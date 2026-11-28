@@ -85,7 +85,7 @@ fallback: each is opt-in and visible, never something you default into.
 | **Multi-tenancy** | tenant-scoped by default, cross-tenant access opt-in and marked |
 | **Batch writes** | per-row pipeline, batched persist, bounded — one denied row persists none |
 | **Transactions** | optional `Store::begin`; the write and its `after_action` roll back together |
-| **Outbox** | `EventHandler::stage` writes the event inside the write's own transaction |
+| **Outbox** | `EventStager::stage` writes the event inside the write's own transaction |
 | **Schema export** | the validated registry as data, and as a JSON Schema document |
 | **Observability** | a `Metrics` seam, `tracing` instrumentation, and a deterministic side-effect sandbox for tests |
 

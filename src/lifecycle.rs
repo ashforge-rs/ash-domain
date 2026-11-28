@@ -35,7 +35,7 @@
 //! handler had not yet pushed to an external broker when close ran are **not**
 //! drained or flushed by close, and **may be lost**. Durable delivery is the
 //! consumer's responsibility, exactly as it is on the normal event path — and
-//! the way to get it is [`EventHandler::stage`](crate::event::EventHandler::stage),
+//! the way to get it is [`EventStager::stage`](crate::EventStager::stage)(crate::event::EventStager::stage),
 //! which records the event inside the write's own transaction, before the commit
 //! and so before close can be in the way at all. Close shuts clients down; it does not become a delivery
 //! guarantee the rest of the core deliberately does not make.

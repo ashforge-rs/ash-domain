@@ -13,7 +13,7 @@
 //! "at-least-once delivery is yours (an outbox)". This example builds that
 //! outbox and holds it to the standard.
 //!
-//! The seam is [`EventHandler::stage`]: it runs **inside the still-open write
+//! The seam is [`EventStager::stage`]: it runs **inside the still-open write
 //! transaction**, so the outbox row and the row it announces commit together or
 //! not at all. [`Sandbox::transactional_context`] is what makes that path
 //! reachable — a plain [`Sandbox::context`] declines transactions, and the
@@ -45,8 +45,8 @@ use std::sync::Arc;
 use ash_domain::attribute::Attribute;
 use ash_domain::sandbox::{Effect, EffectLog, Sandbox, SeededIdGenerator, TransactionalSpyStore};
 use ash_domain::{
-    ActionDef, ActionInput, Context, DataLayer, Domain, DomainEvent, Error, EventHandler, Query,
-    Record, Resource, Result, Value, expect_none, expect_one,
+    ActionDef, ActionInput, Context, DataLayer, Domain, DomainEvent, Error, EventHandler,
+    EventStager, Query, Record, Resource, Result, Value, expect_none, expect_one,
 };
 use async_trait::async_trait;
 
@@ -131,10 +131,15 @@ impl EventHandler for OutboxHandler {
         );
         Ok(())
     }
+}
 
-    /// The seam that closes the gap: called *before* the commit, with the
-    /// transaction's own [`DataLayer`] view. An `Err` here rolls the write back,
-    /// so there is never a row standing with no event to announce it.
+/// The seam that closes the gap: called *before* the commit, with the
+/// transaction's own [`DataLayer`] view. An `Err` here rolls the write back, so
+/// there is never a row standing with no event to announce it. Registering a
+/// stager is also what lets the domain refuse, loudly, to run against a store
+/// with no transaction to join.
+#[async_trait]
+impl EventStager for OutboxHandler {
     async fn stage(&self, event: &DomainEvent, txn: &dyn DataLayer) -> Result<()> {
         // The affected row is the payload. A create always produces one; anything
         // else is a real error, surfaced — never a silently-empty outbox row.
@@ -160,12 +165,6 @@ impl EventHandler for OutboxHandler {
         txn.create("outbox", "id", row).await?;
         Ok(())
     }
-
-    /// Declaring the dependency. This flag is what lets the domain refuse,
-    /// loudly, to run against a store with no transaction to join.
-    fn stages(&self) -> bool {
-        true
-    }
 }
 
 /// A domain over both resources, wired with the outbox handler. `publish`
@@ -174,16 +173,18 @@ fn outbox_domain(sb: &Sandbox, publish: bool) -> Domain {
     // Not `sb.builder()`: that also installs the sandbox's RecordingHandler,
     // and this scenario is about *this* handler's two halves, not the generic
     // event record. So wire the sandbox's clock and ids by hand.
+    let outbox = Arc::new(OutboxHandler {
+        log: sb.effects.clone(),
+        publish,
+    });
     Domain::builder()
         .clock(sb.clock.clone())
         .id_generator(Arc::new(SeededIdGenerator::new(0)))
         .permissive()
         .register::<Order>()
         .register::<Outbox>()
-        .event_handler(Arc::new(OutboxHandler {
-            log: sb.effects.clone(),
-            publish,
-        }))
+        .event_handler(outbox.clone()) // publishes after the commit
+        .event_stager(outbox) // writes the outbox row before it
         .build()
 }
 

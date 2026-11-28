@@ -17,7 +17,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::context::Store;
 use crate::error::Result;
 use crate::query::Query;
 use crate::value::{FromRecord, Record, Value};
@@ -122,28 +121,27 @@ impl ActionDef {
     /// A `generic` action whose body is a **plain async closure** instead of a
     /// hand-written [`GenericHandler`] — the "very plain code" form.
     ///
-    /// The closure takes the [`Changeset`] by value and the optional
-    /// [`Store`] by reference, and returns the action's [`Value`].
+    /// The closure takes the [`Changeset`] by value and returns the action's
+    /// [`Value`].
     ///
     /// ```
     /// use ash_domain::action::ActionDef;
     /// use ash_domain::Value;
     ///
-    /// let preview = ActionDef::generic_lambda("shout", |cs, _store| async move {
+    /// let preview = ActionDef::generic_lambda("shout", |cs| async move {
     ///     let msg = cs.params.get("msg").and_then(Value::as_str).unwrap_or("");
     ///     Ok(Value::from(msg.to_uppercase()))
     /// });
     /// # let _ = preview;
     /// ```
     ///
-    /// **Store limitation.** Because the `store` is *borrowed*, a closure cannot
-    /// hold it across an `.await` — so a generic that reads or writes storage
-    /// (which awaits the [`DataLayer`](crate::DataLayer)) must be a hand-written
-    /// [`GenericHandler`] impl instead. `generic_lambda` is for pure computation
-    /// over the input; `change_lambda` and `prepare_lambda` have no such limit.
+    /// `generic_lambda` is for pure computation over the input. A handler that
+    /// reads or writes storage, or reaches the domain's clients, takes a
+    /// [`HandlerContext`](crate::HandlerContext): write it with
+    /// [`#[handler]`](macro@crate::handler) or implement [`GenericHandler`].
     pub fn generic_lambda<F, Fut>(name: impl Into<String>, lambda: F) -> Self
     where
-        F: Fn(Changeset, Option<&dyn Store>) -> Fut + Send + Sync + 'static,
+        F: Fn(Changeset) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Value>> + Send + 'static,
     {
         Self::generic(name, Arc::new(GenericLambda(lambda)))
@@ -616,27 +614,27 @@ pub trait Validation: Send + Sync {
 /// The body of a [`ActionKind::Generic`] action.
 ///
 /// A generic action is any operation that isn't plain CRUD. The handler gets the
-/// [`Changeset`] (its input params and the actor) and an optional [`Store`]. When
-/// run through [`Domain::run`](crate::Domain::run) the store is
-/// always `Some` — a generic action receives the context's persistence backend and
-/// may read or write; the `Option` remains for hand-built handler contexts that
-/// supply no store.
+/// [`Changeset`] (its input params and the actor) and a
+/// [`HandlerContext`](crate::HandlerContext): the context's [`Store`](crate::Store), read-only
+/// request state, the domain's shared clients, and a scratch bag whose contents
+/// are merged back into the caller's context when the handler succeeds.
 ///
 /// The store is reached through the abstract [`DataLayer`](crate::DataLayer), so
 /// a handler reads and writes without caring whether that layer is in memory, a
-/// local file, a database, or a socket to a remote store:
+/// local file, a database, or a socket to a remote store. The
+/// [`#[handler]`](macro@crate::handler) attribute writes one as a function.
 ///
 /// ```
 /// use ash_domain::action::{Changeset, GenericHandler};
-/// use ash_domain::{Query, Result, Store, Value};
+/// use ash_domain::{Error, HandlerContext, Query, Result, Value};
 ///
 /// /// Counts the records of a resource named by the `of` param.
 /// struct CountAll;
 ///
 /// #[async_trait::async_trait]
 /// impl GenericHandler for CountAll {
-///     async fn run(&self, cs: &mut Changeset, store: Option<&dyn Store>) -> Result<Value> {
-///         let store = store.ok_or_else(|| ash_domain::Error::invalid("needs a store"))?;
+///     async fn run(&self, cs: &mut Changeset, ctx: &mut HandlerContext<'_>) -> Result<Value> {
+///         let store = ctx.store().ok_or_else(|| Error::invalid("needs a store"))?;
 ///         let of = cs.params.get("of").and_then(Value::as_str).unwrap_or("");
 ///         let rows = store.layer().read(&Query::new(of)).await?;
 ///         Ok(Value::Int(rows.len() as i64))
@@ -645,27 +643,12 @@ pub trait Validation: Send + Sync {
 /// ```
 #[async_trait]
 pub trait GenericHandler: Send + Sync {
-    /// Run the custom operation, returning its result value. `store` is `Some`
-    /// when invoked on a persistence-backed context, `None` otherwise.
-    async fn run(&self, changeset: &mut Changeset, store: Option<&dyn Store>) -> Result<Value>;
-
-    /// Run the custom operation with a derived [`HandlerContext`](crate::HandlerContext)
-    /// — the richer, scoped view of the operation (domain handle, read-only
-    /// actor/tenant/meta, and a scratch bag for enrichment).
-    ///
-    /// **Defaults to [`run`](GenericHandler::run)**, reaching the store through
-    /// the context, so every existing handler keeps working unchanged. Override
-    /// this instead of `run` when the handler needs the domain, the request
-    /// metadata, or wants to record enrichment into
-    /// [`scratch`](crate::HandlerContext::scratch_mut). The domain calls this
-    /// method; `run` remains the delegate a plain handler implements.
-    async fn run_ctx(
+    /// Run the custom operation, returning its result value.
+    async fn run(
         &self,
         changeset: &mut Changeset,
         ctx: &mut crate::HandlerContext<'_>,
-    ) -> Result<Value> {
-        self.run(changeset, ctx.store()).await
-    }
+    ) -> Result<Value>;
 }
 
 // ── lambda adapters ──────────────────────────────────────────────────────────
@@ -729,18 +712,21 @@ where
 }
 
 /// Adapts a closure into a [`GenericHandler`]. Built by
-/// [`ActionDef::generic_lambda`]. The store stays borrowed (it can't be owned —
-/// it lives in the context); only the changeset is passed by value.
+/// [`ActionDef::generic_lambda`]; the changeset is passed by value.
 struct GenericLambda<F>(F);
 
 #[async_trait]
 impl<F, Fut> GenericHandler for GenericLambda<F>
 where
-    F: Fn(Changeset, Option<&dyn Store>) -> Fut + Send + Sync,
+    F: Fn(Changeset) -> Fut + Send + Sync,
     Fut: Future<Output = Result<Value>> + Send,
 {
-    async fn run(&self, changeset: &mut Changeset, store: Option<&dyn Store>) -> Result<Value> {
+    async fn run(
+        &self,
+        changeset: &mut Changeset,
+        _ctx: &mut crate::HandlerContext<'_>,
+    ) -> Result<Value> {
         let taken = std::mem::replace(changeset, changeset.placeholder());
-        (self.0)(taken, store).await
+        (self.0)(taken).await
     }
 }

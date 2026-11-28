@@ -136,7 +136,7 @@ fallback.
 
 - Not a transaction *manager* / connection pool — the `Store` owns connections.
 - Not distributed transactions, sagas, or 2PC — out of scope, forever.
-- Not an outbox *engine* — but the seam is now open to one. `EventHandler::stage`
+- Not an outbox *engine* — but the seam is now open to one. `EventStager::stage`
   is handed each event before the commit, with the transaction's own `DataLayer`
   view, so a consumer's handler can write an outbox row in the same transaction
   as the write. The core supplies no outbox table, no relay and no delivery
@@ -161,7 +161,7 @@ fallback.
 ## The outbox seam (follow-on, implemented)
 
 The transaction above made *row + extensions* atomic and left events as the
-explicit best-effort tail. `EventHandler::stage` closes that tail for handlers
+explicit best-effort tail. `EventStager::stage` closes that tail for handlers
 that need it, without the core growing a delivery engine.
 
 ```

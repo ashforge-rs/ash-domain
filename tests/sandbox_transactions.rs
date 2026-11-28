@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use ash_domain::attribute::Attribute;
 use ash_domain::datalayer::DataLayer;
-use ash_domain::event::{DomainEvent, EventHandler};
+use ash_domain::event::{DomainEvent, EventHandler, EventStager};
 use ash_domain::sandbox::Sandbox;
 use ash_domain::{
     ActionDef, ActionInput, Domain, DomainBuilder, Error, Record, Resource, Result, Value,
@@ -117,10 +117,13 @@ struct OutboxHandler;
 
 #[async_trait::async_trait]
 impl EventHandler for OutboxHandler {
-    fn stages(&self) -> bool {
-        true
+    async fn handle(&self, _event: &DomainEvent) -> Result<()> {
+        Ok(())
     }
+}
 
+#[async_trait::async_trait]
+impl EventStager for OutboxHandler {
     async fn stage(&self, event: &DomainEvent, txn: &dyn DataLayer) -> Result<()> {
         txn.create(
             "outbox",
@@ -133,16 +136,16 @@ impl EventHandler for OutboxHandler {
         .await
         .map(|_| ())
     }
-
-    async fn handle(&self, _event: &DomainEvent) -> Result<()> {
-        Ok(())
-    }
 }
 
 #[tokio::test]
 async fn an_outbox_row_is_staged_inside_the_write_transaction() -> Result<()> {
     let sb = Sandbox::new();
-    let domain = note_domain(sb.builder().event_handler(Arc::new(OutboxHandler)));
+    let domain = note_domain(
+        sb.builder()
+            .event_handler(Arc::new(OutboxHandler))
+            .event_stager(Arc::new(OutboxHandler)),
+    );
     let mut ctx = sb.transactional_context();
 
     domain
@@ -177,19 +180,24 @@ async fn a_staging_failure_rolls_the_write_back() -> Result<()> {
     struct FailingOutbox;
     #[async_trait::async_trait]
     impl EventHandler for FailingOutbox {
-        fn stages(&self) -> bool {
-            true
-        }
-        async fn stage(&self, _e: &DomainEvent, _txn: &dyn DataLayer) -> Result<()> {
-            Err(Error::data_layer("injected: outbox unavailable"))
-        }
         async fn handle(&self, _event: &DomainEvent) -> Result<()> {
             Ok(())
         }
     }
 
+    #[async_trait::async_trait]
+    impl EventStager for FailingOutbox {
+        async fn stage(&self, _e: &DomainEvent, _txn: &dyn DataLayer) -> Result<()> {
+            Err(Error::data_layer("injected: outbox unavailable"))
+        }
+    }
+
     let sb = Sandbox::new();
-    let domain = note_domain(sb.builder().event_handler(Arc::new(FailingOutbox)));
+    let domain = note_domain(
+        sb.builder()
+            .event_handler(Arc::new(FailingOutbox))
+            .event_stager(Arc::new(FailingOutbox)),
+    );
     let layer = sb.layer();
     let store =
         ash_domain::sandbox::TransactionalSpyStore::over_spy(layer.clone(), sb.effects.clone());

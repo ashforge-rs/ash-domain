@@ -119,6 +119,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Domain::new(DomainConfig { resources: vec![erase::<A>()], policies, .. }, ctx)` →
   `Domain::builder().register::<A>().policies(policies).build()`.
 
+- `GenericHandler` has one method, `run(&self, &mut Changeset, &mut HandlerContext)`,
+  in place of `run(changeset, store)` plus the `run_ctx` override.
+  `ActionDef::generic_lambda` takes `|changeset| async { … }`.
+- Transactional-outbox staging moved from `EventHandler::stage` +
+  `EventHandler::stages() -> bool` to its own `EventStager` trait, registered
+  with `DomainBuilder::event_stager`. Overriding `stage` but forgetting the
+  `stages()` flag used to skip staging silently on a non-transactional store.
+- `#[derive(Projection)]` is replaced by `#[derive(Resource)]` with
+  `#[resource(read_only)]`.
+
+  **Migration:** a `GenericHandler` reaches the store through `ctx.store()`; an
+  outbox handler moves `stage` into `impl EventStager` and is registered with
+  both `.event_handler(h.clone())` and `.event_stager(h)`.
+
 ### Security
 
 - Fixed an authorization bypass: because write actions did not declare their

@@ -491,7 +491,7 @@ impl Domain {
             ctx.meta(),
             Some(store),
         );
-        let value = handler.run_ctx(&mut cs, &mut hctx).await?;
+        let value = handler.run(&mut cs, &mut hctx).await?;
         trace_event!(&self.trace_gate, "handler");
         // `complete` consumes the derived context, so it cannot be reused past
         // this run — the compiler enforces it. It also ends the shared borrows of
@@ -665,35 +665,34 @@ impl Domain {
             .await
     }
 
-    /// The transactional-outbox pass: hand every registered handler each event
+    /// The transactional-outbox pass: hand every registered stager each event
     /// **before** the commit, through the transaction's own [`DataLayer`] view,
     /// so an outbox row lands atomically with the write it announces.
     ///
-    /// Skipped entirely when no handler stages — the common case pays one
-    /// boolean, not an event construction.
+    /// Skipped entirely when no stager is registered.
     async fn stage_events(
         &self,
         layer: &dyn crate::datalayer::DataLayer,
         staged: &[Changeset],
         results: &[ActionOutcome],
     ) -> Result<()> {
-        if !self.emitter.any_stages() {
+        if self.stagers.is_empty() {
             return Ok(());
         }
         for (cs, result) in staged.iter().zip(results.iter()) {
             let Some(event) = self.build_event(cs, result) else {
                 continue;
             };
-            for handler in self.emitter.handlers() {
-                handler.stage(&event, layer).await?;
+            for stager in self.stagers.iter() {
+                stager.stage(&event, layer).await?;
             }
         }
         trace_event!(&self.trace_gate, "staged_events", rows = staged.len());
         Ok(())
     }
 
-    /// Open the write transaction, refusing the write outright when a registered
-    /// handler stages events but this store offers no transaction to stage into.
+    /// Open the write transaction, refusing the write outright when a stager is
+    /// registered but this store offers no transaction to stage into.
     ///
     /// Silently skipping the staging would leave a deployment believing its
     /// outbox is atomic when it is not — the exact silent degradation this crate
@@ -703,11 +702,11 @@ impl Domain {
         store: &dyn Store,
     ) -> Result<Option<Box<dyn crate::datalayer::Transaction>>> {
         let txn = store.begin().await?;
-        if txn.is_none() && self.emitter.any_stages() {
+        if txn.is_none() && !self.stagers.is_empty() {
             return Err(Error::Unsupported(
-                "an EventHandler stages events into the write transaction, but this Store \
-                 offers none (Store::begin returned None): either use a transactional store \
-                 or drop the staging handler"
+                "an EventStager is registered, but this Store offers no transaction to stage \
+                 into (Store::begin returned None): either use a transactional store or drop \
+                 the stager"
                     .into(),
             ));
         }

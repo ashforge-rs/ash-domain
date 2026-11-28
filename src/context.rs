@@ -825,8 +825,7 @@ impl<'a> HandlerContext<'a> {
     }
 
     /// The [`Store`] the handler runs against, if this operation was invoked on a
-    /// persistence-backed context. Mirrors the `store` argument handlers already
-    /// receive.
+    /// persistence-backed context.
     pub fn store(&self) -> Option<&dyn Store> {
         self.store
     }

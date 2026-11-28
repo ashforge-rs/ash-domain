@@ -71,6 +71,8 @@ pub(crate) struct DomainConfig {
     /// persistence, job-enqueue-on-write, and webhook fan-out build on: a
     /// handler decides what each event becomes.
     pub(crate) event_handlers: Vec<Arc<dyn EventHandler>>,
+    /// Stagers run inside the write transaction, before the commit.
+    pub(crate) event_stagers: Vec<Arc<dyn crate::event::EventStager>>,
     /// The authorization policies, each tagged with the [`Scope`](crate::Scope)
     /// at which it applies. Default: empty and **default-deny** — every
     /// operation is forbidden until a policy allows it (or the set is built with
@@ -120,6 +122,7 @@ impl Default for DomainConfig {
             resources: Vec::new(),
             extensions: Vec::new(),
             event_handlers: Vec::new(),
+            event_stagers: Vec::new(),
             policies: PolicySet::new(),
             clock: Arc::new(SystemClock),
             id_generator: Arc::new(DefaultIdGenerator::default()),
@@ -185,6 +188,15 @@ impl DomainBuilder {
     /// action. Repeatable.
     pub fn event_handler(mut self, handler: Arc<dyn EventHandler>) -> Self {
         self.config.event_handlers.push(handler);
+        self
+    }
+
+    /// Add an [`EventStager`](crate::EventStager): it records each committed
+    /// action's event inside the write transaction (the transactional outbox).
+    /// Repeatable. With one registered, writes require a transactional
+    /// [`Store`](crate::Store).
+    pub fn event_stager(mut self, stager: Arc<dyn crate::event::EventStager>) -> Self {
+        self.config.event_stagers.push(stager);
         self
     }
 

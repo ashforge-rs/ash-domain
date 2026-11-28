@@ -206,7 +206,7 @@ pub use domain::{
     DEFAULT_MAX_BATCH, DEFAULT_MAX_LOAD_DEPTH, DEFAULT_MAX_ROWS, Domain, DomainBuilder,
 };
 pub use error::{Error, Result};
-pub use event::{DomainEvent, Emitter, EventHandler};
+pub use event::{DomainEvent, Emitter, EventHandler, EventStager};
 pub use extension::Extension;
 pub use filter::{CompareOp, Filter};
 pub use id::{DefaultIdGenerator, IdGenerator};
@@ -233,9 +233,12 @@ pub use value::{FromRecord, FromValue, IntoRecord, Record, Value};
 /// hand-writing the trait impl.
 ///
 /// - Container: `#[resource(name = "...", table = "...", tenant = "<attr>",
-///   tenant_layer)]` (name defaults to the lower-cased type; `table` sets the
-///   storage name; `tenant`/`tenant_layer` opt into multitenancy).
-/// - Fields: `#[attribute(primary_key, default = <literal>, embed)]`; each
+///   tenant_layer, read_only, actions = path)]` (name defaults to the
+///   lower-cased type; `table` sets the storage name; `tenant`/`tenant_layer`
+///   opt into multitenancy; `read_only` emits a lone `read` action — the shape a
+///   [`TypedQuery`] returns).
+/// - Fields: `#[attribute(primary_key, version, default = <literal>, embed,
+///   enumerate)]`; each
 ///   field's `AttrType` is a scalar carrying the field's own Rust type (inferred
 ///   automatically), or an embed. `primary_key` names the resource's key (no
 ///   attribute flag survives — it emits a `Resource::primary_key()` override).
@@ -332,32 +335,6 @@ pub use value::{FromRecord, FromValue, IntoRecord, Record, Value};
 #[cfg(feature = "derive")]
 pub use ash_domain_macros::Resource;
 
-/// Derive macro for a **read-only projection** [`Resource`] (requires the
-/// `derive` feature) — the custom shape a [`TypedQuery`] returns.
-///
-/// Identical to [`#[derive(Resource)]`](macro@Resource) but with a single `read`
-/// action instead of the full CRUD set, and no typed `create`/`update`/`destroy`
-/// helpers: a projection / aggregation is never written, only produced as the
-/// result of a [`Domain::query`]. Its lone `read` action is what its policies gate
-/// and redact under.
-///
-/// ```
-/// use ash_domain::{Projection, Resource, ActionKind};
-///
-/// #[derive(Projection, Default)]
-/// #[resource(name = "owner_stats")]
-/// struct OwnerStats {
-///     owner_id: String,
-///     open_count: i64,
-/// }
-///
-/// let actions = OwnerStats::actions();
-/// assert_eq!(actions.len(), 1);
-/// assert_eq!(actions[0].kind, ActionKind::Read);
-/// ```
-#[cfg(feature = "derive")]
-pub use ash_domain_macros::Projection;
-
 /// Derive macro for the [`TypedQuery`] trait (requires the `derive` feature) —
 /// the `impl` boilerplate for a typed query run through [`Domain::query`].
 ///
@@ -369,11 +346,11 @@ pub use ash_domain_macros::Projection;
 ///
 /// ```
 /// use std::sync::Arc;
-/// use ash_domain::{Context, DataLayer, Domain, Projection, PolicySet, Record, Result, Store, TypedQuery, Value};
+/// use ash_domain::{Context, DataLayer, Domain, PolicySet, Resource, Record, Result, Store, TypedQuery, Value};
 /// use ash_domain::datalayer::memory::InMemoryDataLayer;
 ///
-/// #[derive(Projection, Default)]
-/// #[resource(name = "owner_stats")]
+/// #[derive(Resource, Default)]
+/// #[resource(name = "owner_stats", read_only)]
 /// struct OwnerStats {
 ///     owner_id: String,
 ///     open_count: i64,
@@ -437,12 +414,12 @@ pub use ash_domain_macros::Projection;
 ///
 /// ```
 /// use std::sync::Arc;
-/// use ash_domain::{Context, DataLayer, Domain, Projection, PolicySet, Record, Result, Store, TenantStrategy, TypedQuery, Value};
+/// use ash_domain::{Context, DataLayer, Domain, PolicySet, Resource, Record, Result, Store, TenantStrategy, TypedQuery, Value};
 /// use ash_domain::datalayer::memory::InMemoryDataLayer;
 ///
 /// // A tenant-scoped projection: it carries an `org_id` discriminator.
-/// #[derive(Projection, Default)]
-/// #[resource(name = "org_stats", tenant = "org_id")]
+/// #[derive(Resource, Default)]
+/// #[resource(name = "org_stats", tenant = "org_id", read_only)]
 /// struct OrgStats {
 ///     org_id: String,
 ///     open_count: i64,

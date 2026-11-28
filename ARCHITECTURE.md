@@ -45,14 +45,14 @@ default) keeps the immediate-commit path. **Event delivery stays post-commit and
 default** — so the "an `Err` can be returned on a committed row" contract narrows
 to just the event tail. See `docs/transaction-seam.md`.
 
-**That last gap closes with the outbox seam.** `EventHandler::stage` is handed
+**That last gap closes with the outbox seam.** `EventStager::stage` is handed
 each event *before* the commit, together with the transaction's own `DataLayer`
 view, so a handler can write an outbox row in the same transaction as the write
 it announces: the row and its event commit together, and a staging failure rolls
 the write back. The core still ships no outbox table, no relay and no delivery
 machinery — it only offers the transaction it already had; publishing from the
 outbox is the consumer's process. A handler declares the dependency with
-`EventHandler::stages`, and a store that offers no transaction makes the write
+`EventStager`, and a store that offers no transaction makes the write
 fail loudly (`Unsupported`) rather than silently downgrade the guarantee.
 
 **Out of scope (by design).** The core has no **schema migration** engine: a
@@ -509,7 +509,7 @@ Notes on the paths:
   committed and readable. Delivery is in-process and un-retried; a handler that
   must not block the action swallows its own failures. For durable delivery,
   stage the event into an outbox inside the write's own transaction with
-  `EventHandler::stage` (see the top of this document).
+  `EventStager::stage` (see the top of this document).
 - **`HandlerContext` exists only on the generic path** — it is derived per
   handler run and **consumed** (`complete(self)`) when the handler returns, so
   reusing a spent context is a compile error, not a runtime panic.

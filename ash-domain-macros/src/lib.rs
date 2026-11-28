@@ -48,13 +48,11 @@
 //! [`IntoRecord`](macro@IntoRecord), so it flows through the pipeline without a
 //! hand-built `Record`.
 //!
-//! Two further derives cut the boilerplate around **typed queries** (a `read`
-//! reached through `Domain::query` that returns a custom shape):
-//!
-//! * [`Projection`](macro@Projection) — a read-only [`Resource`](macro@Resource)
-//!   (one `read` action, no CRUD verbs): the shape a typed query returns.
-//! * [`TypedQuery`](macro@TypedQuery) — the whole `impl ash_domain::TypedQuery<B>`
-//!   block from one `#[query(resource = …, backend = …, run = …)]` attribute.
+//! For **typed queries** (a `read` reached through `Domain::query` that returns
+//! a custom shape), declare the result with `#[resource(read_only)]` — a single
+//! `read` action instead of the CRUD set — and derive
+//! [`TypedQuery`](macro@TypedQuery) for the whole `impl ash_domain::TypedQuery<B>`
+//! block from one `#[query(resource = …, backend = …, run = …)]` attribute.
 
 use proc_macro::TokenStream;
 use quote::quote;
@@ -85,7 +83,8 @@ enum Conv {
 /// with named fields.
 ///
 /// Container attributes: `#[resource(name = "...", table = "...", tenant =
-/// "...", tenant_layer, actions = path)]`, and the repeatable `#[action(...)]`,
+/// "...", tenant_layer, read_only, actions = path)]` (`read_only` emits a single
+/// `read` action instead of the CRUD set — the shape a typed query returns), and the repeatable `#[action(...)]`,
 /// `#[relationship(...)]`, `#[aggregate(...)]` and `#[computed(...)]`.
 /// Field attributes: `#[attribute(primary_key, version, embed, enumerate,
 /// default = <literal>)]`. The core runs no built-in attribute validation;
@@ -96,13 +95,13 @@ enum Conv {
 )]
 pub fn derive_resource(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    match expand(input, ActionSet::Crud) {
+    match expand(input) {
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
     }
 }
 
-fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::TokenStream> {
+fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let ident = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
@@ -112,6 +111,7 @@ fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::To
     let mut table: Option<String> = None;
     let mut tenant: Option<proc_macro2::TokenStream> = None;
     let mut extra_actions: Option<syn::Path> = None;
+    let mut actions = ActionSet::Crud;
     for attr in &input.attrs {
         if attr.path().is_ident("resource") {
             attr.parse_nested_meta(|meta| {
@@ -131,13 +131,16 @@ fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::To
                 } else if meta.path.is_ident("tenant_layer") {
                     // Layer (schema/DB-per-tenant) strategy.
                     tenant = Some(quote!(::ash_domain::TenantStrategy::Layer));
+                } else if meta.path.is_ident("read_only") {
+                    // A projection / aggregation: one `read`, no writes.
+                    actions = ActionSet::ReadOnly;
                 } else if meta.path.is_ident("actions") {
                     // A `fn() -> Vec<ActionDef>` whose actions are appended.
                     extra_actions = Some(meta.value()?.parse()?);
                 } else {
                     return Err(meta.error(
                         "unknown `resource` option (expected `name`, `table`, `tenant`, \
-                         `tenant_layer`, or `actions`)",
+                         `tenant_layer`, `read_only`, or `actions`)",
                     ));
                 }
                 Ok(())
@@ -419,41 +422,6 @@ fn expand_typed_query(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
             }
         }
     })
-}
-
-/// Derive a **read-only projection** [`Resource`](macro@Resource) — the shape a
-/// [`TypedQuery`](macro@TypedQuery) returns.
-///
-/// A projection / aggregation resource is not stored and not written: it exists
-/// only as the *result* of a typed query, so it needs no `create` / `update` /
-/// `destroy` actions — just a single `read` action for its policies to gate and
-/// redact under. This derive is exactly [`Resource`](macro@Resource) with that
-/// action set: one field per attribute (same `#[attribute(...)]` options), the
-/// `FromRecord` / `IntoRecord` conversions, and a lone `read` action.
-///
-/// ```ignore
-/// use ash_domain::Projection;
-///
-/// #[derive(Projection, Default)]
-/// #[resource(name = "owner_stats")]
-/// struct OwnerStats {
-///     owner_id: String,
-///     open_count: i64,
-/// }
-/// ```
-///
-/// Use plain [`Resource`](macro@Resource) instead when the type is stored and
-/// needs the full CRUD action set.
-#[proc_macro_derive(
-    Projection,
-    attributes(resource, attribute, relationship, aggregate, action, computed)
-)]
-pub fn derive_projection(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    match expand(input, ActionSet::ReadOnly) {
-        Ok(tokens) => tokens.into(),
-        Err(err) => err.to_compile_error().into(),
-    }
 }
 
 /// Which action set a `Resource`-shaped derive emits.
@@ -1856,18 +1824,7 @@ fn expand_step(
         },
         Step::Handler => quote! {
             impl ::ash_domain::action::GenericHandler for #name {
-                async fn run(
-                    &self,
-                    _changeset: &mut ::ash_domain::action::Changeset,
-                    _store: ::std::option::Option<&dyn ::ash_domain::Store>,
-                ) -> ::ash_domain::Result<::ash_domain::Value> {
-                    ::std::result::Result::Err(::ash_domain::Error::invalid(concat!(
-                        "handler `",
-                        stringify!(#name),
-                        "` needs a HandlerContext: run its action through the Domain"
-                    )))
-                }
-                async fn run_ctx(&self, #inputs) #output #block
+                async fn run(&self, #inputs) #output #block
             }
         },
     };

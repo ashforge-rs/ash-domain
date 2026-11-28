@@ -826,7 +826,7 @@ impl Resource for Doc {
                 Ok(q)
             }),
             // generic_lambda: uppercase a param, no storage.
-            ActionDef::generic_lambda("shout", |cs, _store| async move {
+            ActionDef::generic_lambda("shout", |cs| async move {
                 let msg = cs.params.get("msg").and_then(Value::as_str).unwrap_or("");
                 Ok(Value::from(msg.to_uppercase()))
             }),
@@ -836,15 +836,12 @@ impl Resource for Doc {
     }
 }
 
-/// A handler that overrides `run_ctx` to read the derived context — the
+/// A handler that reads the derived context — the
 /// actor and the domain handle — and record enrichment into its scratch bag.
 struct WhoAmI;
 #[async_trait::async_trait]
 impl crate::action::GenericHandler for WhoAmI {
-    async fn run(&self, _cs: &mut Changeset, _store: Option<&dyn Store>) -> Result<Value> {
-        unreachable!("run_ctx is overridden")
-    }
-    async fn run_ctx(&self, _cs: &mut Changeset, ctx: &mut HandlerContext<'_>) -> Result<Value> {
+    async fn run(&self, _cs: &mut Changeset, ctx: &mut HandlerContext<'_>) -> Result<Value> {
         // Prove the derived context sees parent state and the domain, and
         // that scratch is writable and starts empty.
         assert!(ctx.scratch().is_empty());
@@ -4249,6 +4246,10 @@ impl EventHandler for OutboxWriter {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
+}
+
+#[async_trait::async_trait]
+impl crate::event::EventStager for OutboxWriter {
     async fn stage(
         &self,
         event: &DomainEvent,
@@ -4268,9 +4269,6 @@ impl EventHandler for OutboxWriter {
         txn.create("outbox", "id", row).await?;
         Ok(())
     }
-    fn stages(&self) -> bool {
-        true
-    }
 }
 
 fn outbox_domain(handler: Arc<OutboxWriter>) -> Domain {
@@ -4278,7 +4276,8 @@ fn outbox_domain(handler: Arc<OutboxWriter>) -> Domain {
         DomainConfig {
             resources: vec![erase::<Doc>()],
             policies: PolicySet::permissive(),
-            event_handlers: vec![handler],
+            event_handlers: vec![handler.clone()],
+            event_stagers: vec![handler],
             ..DomainConfig::default()
         },
         DomainContext::new(),
