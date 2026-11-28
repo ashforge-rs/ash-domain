@@ -43,8 +43,8 @@ different rows.
 ### Two ways to apply a filter
 
 - **A SQL layer** translates the filter into a `WHERE` clause with bound
-  parameters. [`examples/todo_sqlite.rs`](../../examples/todo_sqlite.rs) shows
-  how.
+  parameters. [`examples/todo_sqlite.rs`](../../examples/todo_sqlite.rs) is a
+  complete one, tested with the conformance kit below.
 - **A store with no query language** checks each row with
   `Filter::matches(&row)`. That is all the in-memory layer does.
 
@@ -58,7 +58,10 @@ assert!(report.is_conformant(), "{report}");
 ```
 
 It covers filters, limits, sorting, paging, batches and conditional writes, and
-(`check_store`) transactions. Give it an empty scratch table.
+(`check_store`) transactions. Give it an empty scratch table with a string
+primary key, one string column (`label`), and, if your layer has a fixed
+schema, an integer column `__ash_conf_version` with a default, which the
+conditional-write check writes.
 
 ## Store and transactions
 

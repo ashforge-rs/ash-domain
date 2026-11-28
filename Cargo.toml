@@ -129,6 +129,8 @@ required-features = ["derive"]
 [[example]]
 name = "todo_sqlite"
 required-features = ["derive"]
+# Its tests run the conformance kit against the SQLite layer.
+test = true
 
 [[example]]
 name = "sandbox_side_effect"

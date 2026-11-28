@@ -18,10 +18,14 @@
 //! The check **writes to the layer** (it creates, updates, and destroys a
 //! fixed handful of rows whose primary keys are prefixed `__ash-conf-`), and
 //! its key-set assertions are exact, so give it an **empty scratch resource**
-//! — for a SQL layer, an empty table with a string primary key and one string
+//! — for a SQL layer, an empty table with a string primary key, one string
 //! column (named `label` unless renamed via
-//! [`attribute`](Conformance::attribute)). It is a test-support facility, not
-//! a runtime one.
+//! [`attribute`](Conformance::attribute)), and an integer column
+//! `__ash_conf_version` with a default, which the conditional-write check
+//! writes (a layer that declines `update_versioned` still needs it, because the
+//! check first sets it through `update`). It is a test-support facility, not a
+//! runtime one. `examples/todo_sqlite.rs` in the repository runs it against a
+//! SQLite layer.
 //!
 //! [`check_store`](Conformance::check_store) is the second half, for a
 //! [`Store`]: transactions live there, not on [`DataLayer`], and declining them

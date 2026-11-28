@@ -1,4 +1,5 @@
-//! A minimal todo app: **make a todo, get a todo**, backed by real SQLite.
+//! A todo app backed by real SQLite: create, read, update, delete, with
+//! optimistic concurrency.
 //!
 //! Run with:
 //!
@@ -8,20 +9,25 @@
 //!
 //! Two pieces:
 //!
-//! 1. A [`Todo`] resource — `id`, `owner`, `message`, `status` — declared the
-//!    ordinary way (attributes + a `create` write and a `read`). `status` is a
-//!    [`Status`] enum: even though this example flows raw [`Record`]s (not a
-//!    derived struct), `#[derive(ValueEnum)]` still gives it a typed, closed set
-//!    of states that convert to/from a [`Value`] at the layer boundary.
-//! 2. A `SqliteDataLayer` that implements the [`DataLayer`] trait over `sqlx`.
-//!    Its `read` translates the query's [`Filter`] into a `WHERE` clause and
-//!    honours the sort, offset and row bound — the whole read contract. Values
-//!    are always bound as parameters and column names come from a fixed list,
-//!    so caller input never reaches the SQL text.
+//! 1. A [`Todo`] resource, declared with the derive. Its `version` attribute
+//!    makes updates conditional: a stale update fails instead of silently
+//!    overwriting someone else's change.
+//! 2. A `SqliteDataLayer` implementing the whole [`DataLayer`] contract over
+//!    `sqlx`: filters, sorting, cursor and offset paging, row bounds,
+//!    all-or-nothing batches and conditional writes. Values are always bound as
+//!    parameters, and table and column names come only from the layer's own
+//!    table list, so caller input never reaches the SQL text.
 //!
-//! Built with the `sandbox` feature, a third piece runs after the app: the same
-//! domain driven under the **sandbox**, with the real SQLite layer wrapped in a
-//! recording, fault-injectable `SpyLayer` — see `sandbox_demo` at the bottom.
+//! The tests at the bottom run the crate's conformance kit against the layer,
+//! which is how to check a layer of your own:
+//!
+//! ```sh
+//! cargo test --example todo_sqlite
+//! ```
+//!
+//! With the `sandbox` feature, the same domain also runs under the **sandbox**,
+//! with the SQLite layer wrapped in a recording, fault-injectable `SpyLayer`;
+//! see `sandbox_demo`.
 //!
 //! ```sh
 //! cargo run --example todo_sqlite --features sandbox
@@ -31,20 +37,19 @@
 
 use std::sync::Arc;
 
-use ash_domain::attribute::Attribute;
-use ash_domain::datalayer::DataLayer;
-use ash_domain::query::{Query, SortDirection};
-use ash_domain::value::{FromValue, Record, Value, value_key};
-use ash_domain::{ActionDef, Context, Domain, Error, Filter, Resource, Result, ValueEnum, record};
-use async_trait::async_trait;
-use sqlx::sqlite::SqlitePoolOptions;
-use sqlx::{Row, SqlitePool};
+use ash_domain::query::SortDirection;
+use ash_domain::value::{Record, Value};
+use ash_domain::{
+    Context, DataLayer, Domain, Error, Filter, Query, Resource, Result, ValueEnum, async_trait,
+    field, filter, record,
+};
+use sqlx::sqlite::{SqlitePoolOptions, SqliteRow};
+use sqlx::{Row, Sqlite, SqlitePool};
 
-// ── the resource: id, owner, message, status ─────────────────────────────────
+// ── the resource ─────────────────────────────────────────────────────────────
 
-/// A closed set of todo states. `#[derive(ValueEnum)]` generates the
-/// `Value` <-> `Status` conversions, so the enum round-trips as a string
-/// (`"open"`, `"done"`, `"in_progress"`) — typed in Rust, plain TEXT in SQLite.
+/// A closed set of todo states. `#[derive(ValueEnum)]` stores them as strings
+/// (`"open"`, `"done"`, `"in_progress"`): typed in Rust, plain TEXT in SQLite.
 #[derive(ValueEnum, Clone, Copy, PartialEq, Debug, Default)]
 enum Status {
     #[default]
@@ -54,123 +59,130 @@ enum Status {
     InProgress,
 }
 
-/// A todo item. Resources are *types*, not values — the schema is metadata.
-struct Todo;
+#[derive(Resource, Default, Debug)]
+#[resource(name = "todo")]
+struct Todo {
+    #[attribute(primary_key)]
+    id: String,
+    owner: String,
+    message: String,
+    #[attribute(enumerate)]
+    status: Status,
+    /// Every update must send the version it read; the domain sets the next one.
+    #[attribute(version, default = 0)]
+    version: i64,
+}
 
-impl Resource for Todo {
-    const NAME: &'static str = "todo";
-    type Data = Record;
+// ── the storage: a DataLayer over SQLite ─────────────────────────────────────
 
-    fn attributes() -> Vec<Attribute> {
-        vec![
-            Attribute::scalar::<String>("id"),
-            Attribute::scalar::<String>("owner"),
-            Attribute::scalar::<String>("message"),
-            // The enum is a scalar of its own Rust type; the layer stores its
-            // string form.
-            Attribute::scalar::<Status>("status"),
-        ]
+/// What a column holds.
+#[derive(Clone, Copy)]
+enum Kind {
+    Text,
+    Int,
+}
+
+/// A table the layer serves: its schema, and the columns it may name in SQL.
+struct Table {
+    name: &'static str,
+    columns: &'static [(&'static str, Kind)],
+    ddl: &'static str,
+}
+
+impl Table {
+    /// The column called `name`. Every column name that reaches the SQL text
+    /// comes from here: the domain only passes declared attributes, but a layer
+    /// should still never splice in a name it has not checked itself.
+    fn column(&self, name: &str) -> Result<(&'static str, Kind)> {
+        self.columns
+            .iter()
+            .copied()
+            .find(|(column, _)| *column == name)
+            .ok_or_else(|| Error::Unsupported(format!("`{}` has no column `{name}`", self.name)))
     }
 
-    fn actions() -> Vec<ActionDef> {
-        // A write to make one, a read to get them. No custom logic — the
-        // defaults (stamp an id on create, hand the query to the layer on read)
-        // are all this app needs.
-        vec![ActionDef::create("create"), ActionDef::read("read")]
+    fn select(&self) -> String {
+        let columns: Vec<_> = self.columns.iter().map(|(name, _)| *name).collect();
+        columns.join(", ")
     }
-}
 
-// ── the storage: a DataLayer over SQLite ────────────────────────────────────────
-
-/// A [`DataLayer`] that stores todos in a single SQLite table.
-struct SqliteDataLayer {
-    pool: SqlitePool,
-}
-
-impl SqliteDataLayer {
-    /// Open an in-memory database and create the `todo` table.
-    async fn connect() -> Result<Self> {
-        let pool = SqlitePoolOptions::new()
-            .connect("sqlite::memory:")
-            .await
-            .map_err(to_data_layer)?;
-        sqlx::query(
-            "CREATE TABLE todo (\
-               id TEXT PRIMARY KEY, \
-               owner TEXT NOT NULL, \
-               message TEXT NOT NULL, \
-               status TEXT NOT NULL)",
-        )
-        .execute(&pool)
-        .await
-        .map_err(to_data_layer)?;
-        Ok(Self { pool })
-    }
-}
-
-/// Decode a `todo` row back into the dynamic [`Record`] the domain speaks.
-///
-/// Fallible on the `status` column: the stored string is validated back through
-/// [`Status::from_value`], so a value that names no variant (a bad migration, a
-/// hand-edited row) surfaces as an error here instead of flowing on as an opaque
-/// string. The other columns are free text and can't be malformed.
-fn row_to_record(row: &sqlx::sqlite::SqliteRow) -> Result<Record> {
-    let status_str = Value::from(row.get::<String, _>("status"));
-    // Round-trip through the enum to reject an unknown status, then store the
-    // canonical string form.
-    let status: Status = Status::from_value(&status_str)?;
-
-    Ok(record! {
-        id: row.get::<String, _>("id"),
-        owner: row.get::<String, _>("owner"),
-        message: row.get::<String, _>("message"),
-        status: status,
-    })
-}
-
-/// A required string column off a `Record`. Caller data is validated, never
-/// unwrapped — a missing/mistyped field is an `Invalid`, not a panic.
-fn required_str(rec: &Record, field: &str) -> Result<String> {
-    rec.get(field)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| Error::invalid(format!("todo record is missing string field `{field}`")))
-}
-
-/// The table's columns. Every column name that reaches the SQL text comes from
-/// here: the domain only passes declared attributes, but a layer should still
-/// never splice a name into SQL that it has not checked itself.
-const COLUMNS: [&str; 4] = ["id", "owner", "message", "status"];
-
-fn column(name: &str) -> Result<&'static str> {
-    COLUMNS
-        .iter()
-        .copied()
-        .find(|c| *c == name)
-        .ok_or_else(|| Error::Unsupported(format!("todo has no column `{name}`")))
-}
-
-/// A bind placeholder for `value`, pushing it onto `binds`. `NULL` is written
-/// as a literal so SQL's own null rules apply (a comparison to `NULL` is
-/// unknown), which is also what [`Filter`] specifies.
-fn placeholder(value: &Value, binds: &mut Vec<String>) -> &'static str {
-    if value.is_null() {
-        "NULL"
-    } else {
-        binds.push(value_key(value));
-        "?"
+    fn decode(&self, row: &SqliteRow) -> Result<Record> {
+        let mut record = Record::new();
+        for &(name, kind) in self.columns {
+            let value = match kind {
+                Kind::Text => Value::from(row.try_get::<String, _>(name).map_err(db)?),
+                Kind::Int => Value::Int(row.try_get::<i64, _>(name).map_err(db)?),
+            };
+            record.insert(name, value);
+        }
+        Ok(record)
     }
 }
 
-/// Translate a [`Filter`] into a SQL condition. Values only ever enter through
-/// `binds`; the SQL text holds operators, placeholders and checked column names.
-fn to_sql(filter: &Filter, binds: &mut Vec<String>) -> Result<String> {
-    let joined = |filters: &[Filter], sep: &str, binds: &mut Vec<String>| -> Result<String> {
+const TODOS: Table = Table {
+    name: "todo",
+    columns: &[
+        ("id", Kind::Text),
+        ("owner", Kind::Text),
+        ("message", Kind::Text),
+        ("status", Kind::Text),
+        ("version", Kind::Int),
+    ],
+    // Every column is NOT NULL, which keeps sorting and cursor paging simple.
+    ddl: "CREATE TABLE todo (\
+            id TEXT PRIMARY KEY, \
+            owner TEXT NOT NULL, \
+            message TEXT NOT NULL, \
+            status TEXT NOT NULL, \
+            version INTEGER NOT NULL)",
+};
+
+fn db(e: sqlx::Error) -> Error {
+    Error::data_layer(e.to_string())
+}
+
+/// Values to bind, in the order their `?` placeholders appear in the SQL.
+#[derive(Default)]
+struct Binds(Vec<Value>);
+
+impl Binds {
+    /// A placeholder for `value` compared with (or stored in) a `kind` column.
+    ///
+    /// A null, or a value of another type, is written as a literal `NULL`: SQL
+    /// then treats the comparison as *unknown*, which is exactly what
+    /// [`Filter`] specifies.
+    fn push(&mut self, kind: Kind, value: &Value) -> &'static str {
+        match (kind, value) {
+            (Kind::Text, Value::Str(_)) | (Kind::Int, Value::Int(_)) => {
+                self.0.push(value.clone());
+                "?"
+            }
+            _ => "NULL",
+        }
+    }
+
+    fn query<'q>(
+        self,
+        sql: &'q str,
+    ) -> sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
+        self.0
+            .into_iter()
+            .fold(sqlx::query(sql), |q, value| match value {
+                Value::Int(i) => q.bind(i),
+                Value::Str(s) => q.bind(s),
+                other => unreachable!("push only keeps text and integers: {other:?}"),
+            })
+    }
+}
+
+/// Translate a [`Filter`] into a SQL condition.
+fn condition(table: &Table, filter: &Filter, binds: &mut Binds) -> Result<String> {
+    let join = |filters: &[Filter], op: &str, binds: &mut Binds| -> Result<String> {
         let parts = filters
             .iter()
-            .map(|f| to_sql(f, binds).map(|sql| format!("({sql})")))
+            .map(|f| condition(table, f, binds).map(|sql| format!("({sql})")))
             .collect::<Result<Vec<_>>>()?;
-        Ok(parts.join(sep))
+        Ok(parts.join(op))
     };
     Ok(match filter {
         Filter::Compare {
@@ -178,21 +190,21 @@ fn to_sql(filter: &Filter, binds: &mut Vec<String>) -> Result<String> {
             op,
             value,
         } => {
-            let col = column(attribute)?;
-            format!("{col} {} {}", op.as_sql(), placeholder(value, binds))
+            let (column, kind) = table.column(attribute)?;
+            format!("{column} {} {}", op.as_sql(), binds.push(kind, value))
         }
         Filter::In { values, .. } if values.is_empty() => "0".into(),
         Filter::In { attribute, values } => {
-            let col = column(attribute)?;
-            let marks: Vec<_> = values.iter().map(|v| placeholder(v, binds)).collect();
-            format!("{col} IN ({})", marks.join(", "))
+            let (column, kind) = table.column(attribute)?;
+            let marks: Vec<_> = values.iter().map(|v| binds.push(kind, v)).collect();
+            format!("{column} IN ({})", marks.join(", "))
         }
-        Filter::IsNull { attribute } => format!("{} IS NULL", column(attribute)?),
+        Filter::IsNull { attribute } => format!("{} IS NULL", table.column(attribute)?.0),
         Filter::And(fs) if fs.is_empty() => "1".into(),
-        Filter::And(fs) => joined(fs, " AND ", binds)?,
+        Filter::And(fs) => join(fs, " AND ", binds)?,
         Filter::Or(fs) if fs.is_empty() => "0".into(),
-        Filter::Or(fs) => joined(fs, " OR ", binds)?,
-        Filter::Not(f) => format!("NOT ({})", to_sql(f, binds)?),
+        Filter::Or(fs) => join(fs, " OR ", binds)?,
+        Filter::Not(f) => format!("NOT ({})", condition(table, f, binds)?),
         // The domain resolves relationship filters before a layer runs.
         Filter::Related { .. } => {
             return Err(Error::Unsupported("unresolved relationship filter".into()));
@@ -200,117 +212,278 @@ fn to_sql(filter: &Filter, binds: &mut Vec<String>) -> Result<String> {
     })
 }
 
-fn to_data_layer(e: sqlx::Error) -> Error {
-    Error::data_layer(e.to_string())
+/// The keyset condition for "rows after the cursor": past it on the first sort
+/// key, or tied there and past it on the second, and so on.
+fn after_cursor(table: &Table, query: &Query, binds: &mut Binds) -> Result<Option<String>> {
+    let Some(cursor) = &query.after else {
+        return Ok(None);
+    };
+    let keys = query.sort.iter().zip(cursor.keys()).collect::<Vec<_>>();
+    let mut branches = Vec::new();
+    for (i, (key, value)) in keys.iter().enumerate() {
+        let mut terms = Vec::new();
+        for (tied, tied_value) in &keys[..i] {
+            let (column, kind) = table.column(&tied.attribute)?;
+            terms.push(format!("{column} = {}", binds.push(kind, tied_value)));
+        }
+        let (column, kind) = table.column(&key.attribute)?;
+        let past = match key.direction {
+            SortDirection::Ascending => ">",
+            SortDirection::Descending => "<",
+        };
+        terms.push(format!("{column} {past} {}", binds.push(kind, value)));
+        branches.push(format!("({})", terms.join(" AND ")));
+    }
+    Ok(Some(branches.join(" OR ")))
+}
+
+/// Build the whole `SELECT` for a query: filter, cursor, order, offset, limit.
+fn select(table: &Table, query: &Query) -> Result<(String, Binds)> {
+    let mut binds = Binds::default();
+    let mut sql = format!("SELECT {} FROM {}", table.select(), table.name);
+
+    let mut conditions = Vec::new();
+    if let Some(filter) = &query.filter {
+        conditions.push(condition(table, filter, &mut binds)?);
+    }
+    conditions.extend(after_cursor(table, query, &mut binds)?);
+    if !conditions.is_empty() {
+        let conditions: Vec<_> = conditions.iter().map(|c| format!("({c})")).collect();
+        sql.push_str(&format!(" WHERE {}", conditions.join(" AND ")));
+    }
+
+    if !query.sort.is_empty() {
+        let keys = query
+            .sort
+            .iter()
+            .map(|key| {
+                let direction = match key.direction {
+                    SortDirection::Ascending => "ASC",
+                    SortDirection::Descending => "DESC",
+                };
+                Ok(format!("{} {direction}", table.column(&key.attribute)?.0))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        sql.push_str(&format!(" ORDER BY {}", keys.join(", ")));
+    }
+
+    // Integers, so formatting them into the SQL is safe. SQLite needs a LIMIT
+    // before an OFFSET; -1 means "no limit".
+    match (query.limit, query.offset) {
+        (Some(limit), offset) => {
+            sql.push_str(&format!(" LIMIT {limit} OFFSET {}", offset.unwrap_or(0)));
+        }
+        (None, Some(offset)) => sql.push_str(&format!(" LIMIT -1 OFFSET {offset}")),
+        (None, None) => {}
+    }
+    Ok((sql, binds))
+}
+
+/// Build an `INSERT` of the columns `record` carries.
+fn insert(table: &Table, record: &Record) -> Result<(String, Binds)> {
+    let mut binds = Binds::default();
+    let mut columns = Vec::new();
+    let mut marks = Vec::new();
+    for (name, value) in record.iter() {
+        let (column, kind) = table.column(name)?;
+        columns.push(column);
+        marks.push(binds.push(kind, value));
+    }
+    let sql = format!(
+        "INSERT INTO {} ({}) VALUES ({})",
+        table.name,
+        columns.join(", "),
+        marks.join(", ")
+    );
+    Ok((sql, binds))
+}
+
+fn insert_error(e: sqlx::Error) -> Error {
+    match e.as_database_error() {
+        Some(d) if d.is_unique_violation() => Error::invalid("a row with this key already exists"),
+        _ => db(e),
+    }
+}
+
+/// A [`DataLayer`] over SQLite, serving the tables it was opened with.
+struct SqliteDataLayer {
+    pool: SqlitePool,
+    tables: &'static [Table],
+}
+
+impl SqliteDataLayer {
+    /// Open an in-memory database and create `tables`.
+    async fn connect(tables: &'static [Table]) -> Result<Self> {
+        // One connection: an in-memory database lives as long as it does.
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .map_err(db)?;
+        for table in tables {
+            sqlx::query(table.ddl).execute(&pool).await.map_err(db)?;
+        }
+        Ok(Self { pool, tables })
+    }
+
+    fn table(&self, resource: &str) -> Result<&'static Table> {
+        self.tables
+            .iter()
+            .find(|t| t.name == resource)
+            .ok_or_else(|| Error::Unsupported(format!("no table for resource `{resource}`")))
+    }
+
+    /// `UPDATE … RETURNING` the row, if `id` exists and (when given) still holds
+    /// the expected version. One statement, so the check and the write are
+    /// atomic.
+    async fn update_row(
+        &self,
+        table: &Table,
+        pk: &str,
+        id: &Value,
+        changes: &Record,
+        expected: Option<(&str, &Value)>,
+    ) -> Result<Option<Record>> {
+        let mut binds = Binds::default();
+        let mut sets = Vec::new();
+        for (name, value) in changes.iter() {
+            let (column, kind) = table.column(name)?;
+            sets.push(format!("{column} = {}", binds.push(kind, value)));
+        }
+        let (pk, kind) = table.column(pk)?;
+        let mut filter = format!("{pk} = {}", binds.push(kind, id));
+        if let Some((attribute, value)) = expected {
+            let (column, kind) = table.column(attribute)?;
+            filter.push_str(&format!(" AND {column} = {}", binds.push(kind, value)));
+        }
+        let sql = format!(
+            "UPDATE {} SET {} WHERE {filter} RETURNING {}",
+            table.name,
+            sets.join(", "),
+            table.select()
+        );
+        let row = binds
+            .query(&sql)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?;
+        row.map(|row| table.decode(&row)).transpose()
+    }
 }
 
 #[async_trait]
 impl DataLayer for SqliteDataLayer {
-    async fn create(&self, _resource: &str, _pk: &str, record: Record) -> Result<Record> {
-        let id = required_str(&record, "id")?;
-        let owner = required_str(&record, "owner")?;
-        let message = required_str(&record, "message")?;
-        // Read the status as a typed `Status` (rejecting an unknown one), then
-        // bind its canonical string. `Value::from(status)` is the enum's wire form.
-        let status = record
-            .get("status")
-            .map(Status::from_value)
-            .transpose()?
-            .unwrap_or_default();
-        sqlx::query("INSERT INTO todo (id, owner, message, status) VALUES (?, ?, ?, ?)")
-            .bind(&id)
-            .bind(&owner)
-            .bind(&message)
-            .bind(value_key(&Value::from(status)))
+    async fn create(&self, resource: &str, _pk: &str, record: Record) -> Result<Record> {
+        let (sql, binds) = insert(self.table(resource)?, &record)?;
+        binds
+            .query(&sql)
             .execute(&self.pool)
             .await
-            .map_err(to_data_layer)?;
+            .map_err(insert_error)?;
         Ok(record)
     }
 
-    async fn read(&self, query: &Query) -> Result<Vec<Record>> {
-        let mut sql = String::from("SELECT id, owner, message, status FROM todo");
-        let mut binds: Vec<String> = Vec::new();
-
-        if let Some(filter) = &query.filter {
-            sql.push_str(" WHERE ");
-            sql.push_str(&to_sql(filter, &mut binds)?);
+    /// The default `create_many` inserts row by row; a transaction makes the
+    /// batch all-or-nothing.
+    async fn create_many(
+        &self,
+        resource: &str,
+        _pk: &str,
+        records: Vec<Record>,
+    ) -> Result<Vec<Record>> {
+        let table = self.table(resource)?;
+        let mut txn = self.pool.begin().await.map_err(db)?;
+        for record in &records {
+            let (sql, binds) = insert(table, record)?;
+            // Dropping `txn` on an error rolls the earlier rows back.
+            binds
+                .query(&sql)
+                .execute(&mut *txn)
+                .await
+                .map_err(insert_error)?;
         }
-        if query.after.is_some() {
-            // Keyset paging is not implemented here; say so rather than return
-            // the wrong page.
-            return Err(Error::Unsupported(
-                "todo: cursor paging; use offset paging".into(),
-            ));
-        }
-        if !query.sort.is_empty() {
-            let keys = query
-                .sort
-                .iter()
-                .map(|key| {
-                    let dir = match key.direction {
-                        SortDirection::Ascending => "ASC",
-                        SortDirection::Descending => "DESC",
-                    };
-                    Ok(format!("{} {dir}", column(&key.attribute)?))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            sql.push_str(" ORDER BY ");
-            sql.push_str(&keys.join(", "));
-        }
-        // Integers, so formatting them into the SQL is safe. SQLite needs a
-        // LIMIT before an OFFSET; -1 means "no limit".
-        match (query.limit, query.offset) {
-            (Some(limit), offset) => {
-                sql.push_str(&format!(" LIMIT {limit} OFFSET {}", offset.unwrap_or(0)));
-            }
-            (None, Some(offset)) => sql.push_str(&format!(" LIMIT -1 OFFSET {offset}")),
-            (None, None) => {}
-        }
-
-        let mut q = sqlx::query(&sql);
-        for b in &binds {
-            q = q.bind(b);
-        }
-        let rows = q.fetch_all(&self.pool).await.map_err(to_data_layer)?;
-        rows.iter().map(row_to_record).collect()
+        txn.commit().await.map_err(db)?;
+        Ok(records)
     }
 
-    async fn get(&self, _resource: &str, _pk: &str, id: &Value) -> Result<Option<Record>> {
-        let row = sqlx::query("SELECT id, owner, message, status FROM todo WHERE id = ?")
-            .bind(value_key(id))
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(to_data_layer)?;
-        row.as_ref().map(row_to_record).transpose()
+    async fn read(&self, query: &Query) -> Result<Vec<Record>> {
+        let table = self.table(&query.resource)?;
+        let (sql, binds) = select(table, query)?;
+        let rows = binds.query(&sql).fetch_all(&self.pool).await.map_err(db)?;
+        rows.iter().map(|row| table.decode(row)).collect()
+    }
+
+    async fn get(&self, resource: &str, pk: &str, id: &Value) -> Result<Option<Record>> {
+        let mut query = Query::new(resource);
+        query.filter = Some(Filter::eq(pk, id.clone()));
+        Ok(self.read(&query).await?.into_iter().next())
     }
 
     async fn update(
         &self,
-        _resource: &str,
-        _pk: &str,
-        _id: &Value,
-        _changes: &Record,
+        resource: &str,
+        pk: &str,
+        id: &Value,
+        changes: &Record,
     ) -> Result<Record> {
-        // This tiny app only makes and gets todos; editing is out of scope.
-        Err(Error::Unsupported("todo update".into()))
+        let table = self.table(resource)?;
+        // SQL has no empty `SET`; with nothing to change, return the row as is.
+        let row = if changes.iter().next().is_none() {
+            self.get(resource, pk, id).await?
+        } else {
+            self.update_row(table, pk, id, changes, None).await?
+        };
+        row.ok_or_else(|| Error::NotFound(format!("{resource}/{id:?}")))
     }
 
-    async fn destroy(&self, _resource: &str, _pk: &str, _id: &Value) -> Result<()> {
-        Err(Error::Unsupported("todo destroy".into()))
+    async fn update_versioned(
+        &self,
+        resource: &str,
+        pk: &str,
+        id: &Value,
+        changes: &Record,
+        version_attribute: &str,
+        expected: &Value,
+    ) -> Result<Record> {
+        let table = self.table(resource)?;
+        let expected = Some((version_attribute, expected));
+        if let Some(row) = self.update_row(table, pk, id, changes, expected).await? {
+            return Ok(row);
+        }
+        // Nothing matched: either the row is gone, or someone changed it first.
+        match self.get(resource, pk, id).await? {
+            Some(_) => Err(Error::Conflict {
+                resource: resource.to_string(),
+                message: format!("{id:?} has changed since it was read"),
+            }),
+            None => Err(Error::NotFound(format!("{resource}/{id:?}"))),
+        }
+    }
+
+    async fn destroy(&self, resource: &str, pk: &str, id: &Value) -> Result<()> {
+        let table = self.table(resource)?;
+        let (pk, kind) = table.column(pk)?;
+        let mut binds = Binds::default();
+        let sql = format!(
+            "DELETE FROM {} WHERE {pk} = {}",
+            table.name,
+            binds.push(kind, id)
+        );
+        // Deleting a row that is already gone is not an error.
+        binds.query(&sql).execute(&self.pool).await.map_err(db)?;
+        Ok(())
     }
 }
 
 // ── the sandbox, over the real layer ─────────────────────────────────────────
 
-/// The same domain, driven under the sandbox — against the *real* SQLite layer.
+/// The same domain, driven under the sandbox, against the *real* SQLite layer.
 ///
 /// The bundled `sb.context()` would hand out an in-memory store; this scenario
-/// wants the actual `SqliteDataLayer`, so it hand-wires the parts instead: the
-/// layer goes inside a [`SpyLayer`](ash_domain::sandbox::SpyLayer) sharing the
-/// sandbox's effect log and fault plan. Every call is then recorded — values
-/// and outcome — and can be failed on purpose, while `sb.config()` keeps time
-/// and ids deterministic (manual clock, seeded generator).
+/// wants the actual `SqliteDataLayer`, so the layer goes inside a
+/// [`SpyLayer`](ash_domain::sandbox::SpyLayer) sharing the sandbox's effect log
+/// and fault plan. Every call is then recorded (values and outcome) and can be
+/// failed on purpose, while `sb.builder()` keeps time and ids deterministic.
 #[cfg(feature = "sandbox")]
 async fn sandbox_demo() -> Result<()> {
     use ash_domain::sandbox::{Sandbox, SpyLayer};
@@ -318,58 +491,50 @@ async fn sandbox_demo() -> Result<()> {
 
     let sb = Sandbox::new();
     // With `--features sandbox,trace`, also collect the execution trace: the
-    // pipeline's spans and events join the same effect log (kinds "trace.span"
-    // and "trace"), assertable like any other effect.
+    // pipeline's spans and events join the same effect log.
     #[cfg(feature = "trace")]
     let _trace_guard = sb.collect_tracing();
     let layer = Arc::new(
-        SpyLayer::new(SqliteDataLayer::connect().await?, sb.effects.clone())
-            .with_faults(sb.faults.clone()),
+        SpyLayer::new(
+            SqliteDataLayer::connect(&[TODOS]).await?,
+            sb.effects.clone(),
+        )
+        .with_faults(sb.faults.clone()),
     );
     let domain = sb.builder().register::<Todo>().build();
     #[cfg(feature = "trace")]
     domain.enable_tracing();
     let mut ctx = Context::new(layer);
 
-    // A committed create: recorded as a "write" (outcome "ok") and — post-commit
-    // — as an "event". The id comes from the seeded generator: same seed, same id.
-    let todo = record! { owner: "alice", message: "water plants" };
+    // A committed create: recorded as a "write" (outcome "ok") and, after the
+    // commit, as an "event". The id comes from the seeded generator.
+    let todo = record! { owner: "alice", message: "water plants", status: Status::Open };
     let created = domain.create::<Todo>(&mut ctx, todo.clone()).await?;
-    println!(
-        "sandbox    created {:?} (deterministic id)",
-        created.get("id")
-    );
+    println!("sandbox    created {} (deterministic id)", created.id);
 
-    // Script a fault: the db "goes down" for writes. The call still happens —
-    // and is still recorded (outcome "fault") — but never reaches SQLite.
+    // Script a fault: the db "goes down" for writes. The call is still recorded
+    // (outcome "fault") but never reaches SQLite.
     sb.faults
         .set(|call| (call.kind == "write").then(|| Error::data_layer("injected: db down")));
     let err = domain.create::<Todo>(&mut ctx, todo).await.unwrap_err();
     sb.faults.clear();
     println!("sandbox    second create failed on purpose: {err}");
 
-    // Assert over the log: one committed write, one faulted write — and exactly
-    // one post-commit event, because the faulted create never committed.
+    // One committed write, one faulted write, and exactly one event, because
+    // the faulted create never committed.
     expect_one!(sb.effects, "write", op: "create", outcome: "ok")?;
     expect_one!(sb.effects, "write", op: "create", outcome: "fault")?;
     expect_count!(sb.effects, 1, "event")?;
 
-    // The trace corroborates the story: both creates were staged and
-    // authorized, but exactly one reached "persisted".
+    // The trace tells the same story: both creates were staged and authorized,
+    // but only one reached "persisted".
     #[cfg(feature = "trace")]
     {
         expect_count!(sb.effects, 2, "trace", step: "staged")?;
         expect_count!(sb.effects, 1, "trace", step: "persisted")?;
-        let traced = sb
-            .effects
-            .all()
-            .iter()
-            .filter(|e| e.kind == "trace")
-            .count();
-        println!("sandbox    trace: {traced} pipeline events, one \"persisted\"");
     }
 
-    // The real layer agrees with the log: only the committed todo is in SQLite.
+    // The real layer agrees with the log.
     let rows = domain.read::<Todo>(&ctx).await?;
     println!(
         "sandbox    sqlite holds {} row(s), as the log said",
@@ -382,57 +547,223 @@ async fn sandbox_demo() -> Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    // Wire the domain over the SQLite layer. `Arc<L: DataLayer>` is already a
-    // `Store`, so the layer *is* the backend — no wrapper needed. `permissive()`
-    // keeps this focused example about persistence, not authorization.
-    let layer = SqliteDataLayer::connect().await?;
+    // A data layer in an `Arc` is already a `Store`, so it is the backend.
+    // `permissive()` keeps this example about storage, not authorization.
+    let layer = SqliteDataLayer::connect(&[TODOS]).await?;
     let domain = Domain::builder().register::<Todo>().permissive().build();
     let mut ctx = Context::new(Arc::new(layer));
 
-    // ── make a todo ──────────────────────────────────────────────────────────
-    // This example flows raw `Record`s (rather than a derived struct) to keep the
-    // spotlight on the `DataLayer` trait; the ergonomic verbs still apply. The
-    // status is set as a typed `Status` — `Value::from(status)` is its wire form.
-    let new_todo = record! { owner: "alice", message: "buy milk", status: Status::InProgress };
+    // ── create ───────────────────────────────────────────────────────────────
+    let todo = domain
+        .create::<Todo>(
+            &mut ctx,
+            record! { owner: "alice", message: "buy milk", status: Status::Open },
+        )
+        .await?;
+    println!("created    {:?} (version {})", todo.message, todo.version);
 
-    let created = domain.create::<Todo>(&mut ctx, new_todo).await?;
-    let id = created.get("id").cloned().unwrap_or(Value::Null);
-    println!("made todo  {id:?} -> {:?}", created.get("message"));
+    // A batch is all-or-nothing.
+    domain
+        .create_many::<Todo>(
+            &mut ctx,
+            [
+                record! { owner: "alice", message: "water plants", status: Status::Open },
+                record! { owner: "bo", message: "file taxes", status: Status::Done },
+            ],
+        )
+        .await?;
 
-    // ── get a todo (by id) ───────────────────────────────────────────────────
-    // `get` is a read filtered by `id IN (…)`, which the layer turns into SQL.
-    // The `status` column comes back as a typed `Status`, exhaustively
-    // matchable.
-    match domain.read::<Todo>(&ctx).get(id.clone()).await? {
-        Some(todo) => {
-            let status = todo
-                .get("status")
-                .map(Status::from_value)
-                .transpose()?
-                .unwrap_or_default();
-            let label = match status {
-                Status::Open => "not started",
-                Status::InProgress => "under way",
-                Status::Done => "finished",
-            };
-            println!(
-                "got todo   owner={:?} message={:?} status={status:?} ({label})",
-                todo.get("owner"),
-                todo.get("message"),
-            );
+    // ── update, and a lost race ──────────────────────────────────────────────
+    // An update sends the version it read.
+    let started = domain
+        .update::<Todo>(
+            &mut ctx,
+            todo.id.clone(),
+            record! { status: Status::InProgress, version: todo.version },
+        )
+        .await?;
+    println!(
+        "updated    {:?} (version {})",
+        started.status, started.version
+    );
+
+    // Someone still holding the old version is refused, not silently applied.
+    let stale = domain
+        .update::<Todo>(
+            &mut ctx,
+            todo.id.clone(),
+            record! { message: "buy oat milk", version: todo.version },
+        )
+        .await;
+    match stale {
+        Err(Error::Conflict { .. }) => println!("stale      update refused: reload and retry"),
+        other => {
+            return Err(Error::invalid(format!(
+                "expected a conflict, got {other:?}"
+            )));
         }
-        None => println!("no todo with id {id:?}"),
     }
 
-    // ── list a user's todos ──────────────────────────────────────────────────
-    let alices: Vec<Record> = domain
+    // ── read: filter, sort, page ─────────────────────────────────────────────
+    // Sort by `id` last: a cursor needs an order with no ties.
+    let mut pending = domain
         .read::<Todo>(&ctx)
-        .filter(Filter::eq("owner", "alice"))
+        .filter(filter!(Todo: owner == "alice" && status != Status::Done))
+        .sort_asc(field!(Todo: message))
+        .sort_asc(field!(Todo: id))
+        .limit(1)
+        .page()
         .await?;
-    println!("alice has {} todo(s)", alices.len());
+    loop {
+        for todo in pending.rows() {
+            println!("pending    {:?}", todo.message);
+        }
+        let Some(cursor) = pending.cursor().cloned() else {
+            break;
+        };
+        pending = domain
+            .read::<Todo>(&ctx)
+            .filter(filter!(Todo: owner == "alice" && status != Status::Done))
+            .sort_asc(field!(Todo: message))
+            .sort_asc(field!(Todo: id))
+            .limit(1)
+            .after(cursor)
+            .page()
+            .await?;
+    }
+
+    // ── destroy ──────────────────────────────────────────────────────────────
+    domain.destroy::<Todo>(&mut ctx, todo.id.clone()).await?;
+    let gone = domain.read::<Todo>(&ctx).get(todo.id).await?.is_none();
+    println!("destroyed  gone: {gone}");
 
     #[cfg(feature = "sandbox")]
     sandbox_demo().await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use ash_domain::datalayer::conformance::Conformance;
+
+    use super::*;
+
+    /// The conformance kit's scratch table: a string key, one string column, and
+    /// the version column its conditional-write check writes.
+    const SCRATCH: Table = Table {
+        name: "scratch",
+        columns: &[
+            ("id", Kind::Text),
+            ("label", Kind::Text),
+            ("__ash_conf_version", Kind::Int),
+        ],
+        ddl: "CREATE TABLE scratch (\
+                id TEXT PRIMARY KEY, \
+                label TEXT NOT NULL, \
+                __ash_conf_version INTEGER NOT NULL DEFAULT 0)",
+    };
+
+    #[tokio::test]
+    async fn the_layer_passes_the_conformance_kit() {
+        let layer = SqliteDataLayer::connect(&[SCRATCH]).await.unwrap();
+        let report = Conformance::new("scratch", "id").check(&layer).await;
+        assert!(report.is_conformant(), "{report}");
+        // Conditional writes are implemented, not declined.
+        assert!(report.passed().contains(&"honours-conditional-write"));
+    }
+
+    async fn todos() -> (Domain, Context<Arc<SqliteDataLayer>>) {
+        let layer = SqliteDataLayer::connect(&[TODOS]).await.unwrap();
+        let domain = Domain::builder().register::<Todo>().permissive().build();
+        (domain, Context::new(Arc::new(layer)))
+    }
+
+    fn todo(id: &str, message: &str) -> Record {
+        record! { id: id, owner: "alice", message: message, status: Status::Open }
+    }
+
+    #[tokio::test]
+    async fn a_stale_update_is_a_conflict_and_changes_nothing() {
+        let (domain, mut ctx) = todos().await;
+        let created = domain
+            .create::<Todo>(&mut ctx, todo("t1", "first"))
+            .await
+            .unwrap();
+        let v = created.version;
+        domain
+            .update::<Todo>(&mut ctx, "t1", record! { message: "second", version: v })
+            .await
+            .unwrap();
+        let stale = domain
+            .update::<Todo>(&mut ctx, "t1", record! { message: "third", version: v })
+            .await;
+        assert!(matches!(stale, Err(Error::Conflict { .. })), "{stale:?}");
+        let row = domain.read::<Todo>(&ctx).get("t1").await.unwrap().unwrap();
+        assert_eq!(row.message, "second");
+    }
+
+    #[tokio::test]
+    async fn a_batch_with_a_duplicate_key_writes_nothing() {
+        let (domain, mut ctx) = todos().await;
+        let result = domain
+            .create_many::<Todo>(&mut ctx, [todo("t1", "a"), todo("t1", "b")])
+            .await;
+        assert!(matches!(result, Err(Error::Invalid { .. })), "{result:?}");
+        assert!(domain.read::<Todo>(&ctx).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cursor_paging_walks_ties_in_both_directions() {
+        let (domain, mut ctx) = todos().await;
+        let rows = [
+            todo("t1", "b"),
+            todo("t2", "a"),
+            todo("t3", "b"),
+            todo("t4", "c"),
+        ];
+        domain.create_many::<Todo>(&mut ctx, rows).await.unwrap();
+
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let mut read = domain
+                .read::<Todo>(&ctx)
+                .sort_desc("message")
+                .sort_asc("id")
+                .limit(1);
+            if let Some(cursor) = cursor {
+                read = read.after(cursor);
+            }
+            let page = read.page().await.unwrap();
+            seen.extend(page.rows().iter().map(|t| t.id.clone()));
+            cursor = page.cursor().cloned();
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen, ["t4", "t1", "t3", "t2"]);
+    }
+
+    #[tokio::test]
+    async fn hostile_input_is_data_not_sql() {
+        let (domain, mut ctx) = todos().await;
+        let hostile = "x'); DROP TABLE todo; --";
+        domain
+            .create::<Todo>(&mut ctx, todo("t1", hostile))
+            .await
+            .unwrap();
+        let found = domain
+            .read::<Todo>(&ctx)
+            .filter(Filter::eq("message", hostile))
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        // A column the resource doesn't declare is refused before any SQL.
+        let bad = domain
+            .read::<Todo>(&ctx)
+            .filter(Filter::eq(hostile, "y"))
+            .await;
+        assert!(matches!(bad, Err(Error::Invalid { .. })), "{bad:?}");
+    }
 }

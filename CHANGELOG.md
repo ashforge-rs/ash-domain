@@ -50,6 +50,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in-memory backend is unchanged), `ash-log` 0.1.1, `ash-fsm` 0.1.1, and `syn`
   3.0.10 for the derive macros.
 
+### Examples
+
+- `todo_sqlite` is now a complete SQLite `DataLayer`: update, destroy,
+  conditional (versioned) writes, all-or-nothing batches and cursor paging,
+  driven by a table description. Its tests run the conformance kit
+  (`cargo test --example todo_sqlite`), and CI runs them.
+
 ### Tooling
 
 - CI now also builds the docs with warnings as errors, builds and tests with

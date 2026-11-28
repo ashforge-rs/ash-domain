@@ -290,8 +290,9 @@ let ctx = Context::new(Arc::new(MyStore { /* … */ }));
 - **Unsupported parts:** a layer that can't execute part of a query returns
   `Error::Unsupported`.
 - **A SQL layer** translates the filter into a `WHERE` clause with bound
-  parameters. [`examples/todo_sqlite.rs`](examples/todo_sqlite.rs) shows the
-  translation, with create, read and get over SQLite.
+  parameters. [`examples/todo_sqlite.rs`](examples/todo_sqlite.rs) is a whole
+  SQLite layer, including paging, batches and conditional writes, tested with
+  the conformance kit.
 - **A store with no query language** can apply the filter row by row with
   `Filter::matches`, as the built-in in-memory layer does.
 - **Check your layer** with the conformance kit in a test:
