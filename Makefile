@@ -12,7 +12,7 @@ CARGO ?= cargo
 
 .DEFAULT_GOAL := build
 
-.PHONY: help build check test test-all run fmt clippy clippy-all clean
+.PHONY: help build check test test-all test-minimal run fmt clippy clippy-all doc deny semver bench ci clean
 
 help: ## Show this help.
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -43,6 +43,24 @@ clippy: ## Lint with clippy, warnings as errors.
 
 clippy-all: ## Lint every feature with clippy, warnings as errors.
 	$(CARGO) clippy --all-targets --all-features -- -D warnings
+
+test-minimal: ## Build and test with every optional feature off (as CI does).
+	$(CARGO) build --no-default-features
+	$(CARGO) test --no-default-features --lib --tests
+
+doc: ## Build the docs, warnings as errors.
+	RUSTDOCFLAGS="-D warnings" $(CARGO) doc --workspace --no-deps --all-features
+
+deny: ## Check dependencies: advisories, licenses, bans, sources (needs cargo-deny).
+	$(CARGO) deny check
+
+semver: ## Check for breaking changes against crates.io (needs cargo-semver-checks).
+	$(CARGO) semver-checks
+
+bench: ## Run the benchmarks.
+	$(CARGO) bench --bench pipeline
+
+ci: fmt clippy-all doc test-all test-minimal deny ## Run the local equivalent of CI.
 
 clean: ## Remove cargo build artifacts.
 	$(CARGO) clean

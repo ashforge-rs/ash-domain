@@ -40,6 +40,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Each resource's actions are built once, when the domain is built, instead of
   on every call.
 
+### Tooling
+
+- CI now also builds the docs with warnings as errors, builds and tests with
+  every optional feature off, runs `cargo deny` (advisories, licenses, bans,
+  sources for shipped dependencies; see `deny.toml`) and `cargo semver-checks`
+  against the published crate. `make ci` runs the local equivalent.
+- `filter!`'s `{ expr }` splice no longer triggers an `unused_braces` warning in
+  the caller's code on Rust 1.88.
+
 ### Documentation
 
 - New `QUICKSTART.md`: a step-by-step guide (resources, CRUD, filtering,

@@ -8,6 +8,7 @@
 //!
 //! Lives in an external test crate because the `#[derive(Resource)]` expansion
 //! emits `::ash_domain::…` paths that only resolve outside the crate itself.
+#![cfg(feature = "derive")]
 
 use std::sync::Arc;
 

@@ -1592,7 +1592,11 @@ fn filter_expr(ty: &syn::Type, expr: &syn::Expr) -> syn::Result<proc_macro2::Tok
         Expr::Block(b) => {
             // `{ expr }` — splice any `Filter` expression as-is.
             let block = &b.block;
-            quote!(::ash_domain::Filter::from(#block))
+            quote!({
+                #[allow(unused_braces)]
+                let __filter = ::ash_domain::Filter::from(#block);
+                __filter
+            })
         }
         Expr::Path(_) => {
             // A bare boolean field: `done` means `done == true`.

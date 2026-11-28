@@ -1,6 +1,6 @@
 [package]
 name = "ash-domain"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Giorgos Ntemiris <gntem@users.noreply.github.com>"]
@@ -77,7 +77,7 @@ tracing = { version = "0.1", optional = true }
 
 # The derive macros live in a sibling crate in this workspace (proc-macro crates
 # must stand alone); ash-domain re-exports them behind the `derive` feature.
-ash-domain-macros = { version = "0.1", path = "ash-domain-macros", optional = true }
+ash-domain-macros = { version = "0.2", path = "ash-domain-macros", optional = true }
 
 # --- ash-* ecosystem ---
 # ash-fsm powers the state-machine extension (guarded, validated transitions),
@@ -121,6 +121,14 @@ async-trait = "0.1"
 # database. Bundled driver, no system libsqlite3 needed.
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros"] }
 criterion = { version = "0.5", features = ["async_tokio"] }
+
+[[example]]
+name = "todo"
+required-features = ["derive"]
+
+[[example]]
+name = "todo_sqlite"
+required-features = ["derive"]
 
 [[example]]
 name = "sandbox_side_effect"

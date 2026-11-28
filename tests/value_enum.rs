@@ -10,6 +10,7 @@
 //!
 //! External test crate on purpose: the derive expands to `::ash_domain::…` paths
 //! that only resolve outside `ash-domain` itself.
+#![cfg(feature = "derive")]
 
 use std::sync::Arc;
 

@@ -4,6 +4,7 @@
 //! crates.io and GitHub, not by rustdoc), so its one code block lives here too —
 //! if the API moves, this fails to build rather than the README quietly going
 //! stale. Keep the two in step.
+#![cfg(feature = "derive")]
 
 use std::sync::Arc;
 

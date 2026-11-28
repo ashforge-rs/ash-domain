@@ -5,6 +5,7 @@
 //! `Closing` (and does so having touched nothing), and `close` drives every
 //! registered `Closable` in reverse registration order, best-effort, even when
 //! one of them fails.
+#![cfg(feature = "derive")]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
