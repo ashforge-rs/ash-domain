@@ -36,8 +36,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - New `QUICKSTART.md`: a step-by-step guide (resources, CRUD, filtering,
   behaviour, authorization, multitenancy, a real database), compiled and run as
   `tests/quickstart.rs`.
-- `README.md`, `ARCHITECTURE.md` and the crate-level docs rewritten for the new
-  API.
+- `README.md` and the crate-level docs rewritten for the new API.
+- `ARCHITECTURE.md` is now a one-page map; the detail moved to short topic pages
+  under `docs/architecture/` (resources, actions, reads, authorization, tenancy,
+  storage, context, events and extensions). The outdated design note
+  `docs/transactions.md` is folded into `docs/architecture/storage.md`.
 
 ### Changed (breaking)
 

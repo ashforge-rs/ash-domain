@@ -198,7 +198,7 @@ pub trait DataLayer: Send + Sync {
 /// non-transactional path (persist commits immediately, best-effort events). The
 /// core ships **no** transaction runtime — a real implementation wraps whatever
 /// its storage provides (a SQL `BEGIN`/`COMMIT`, a batch buffer). See
-/// `docs/transactions.md`.
+/// `docs/architecture/storage.md`.
 ///
 /// `commit`/`rollback` take `self: Box<Self>` so a spent transaction cannot be
 /// reused — the type system enforces it, the same way [`HandlerContext::complete`]

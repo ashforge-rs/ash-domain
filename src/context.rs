@@ -446,7 +446,7 @@ pub trait Store: Send + Sync {
     /// which is a consumer concern.
     ///
     /// The default declines, so every existing backend is unaffected. Override it
-    /// to opt a store into transactional writes. See `docs/transactions.md`.
+    /// to opt a store into transactional writes. See `docs/architecture/storage.md`.
     async fn begin(&self) -> Result<Option<Box<dyn crate::datalayer::Transaction>>> {
         Ok(None)
     }
