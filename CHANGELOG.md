@@ -31,6 +31,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (which never matches) is rejected in favour of `field.is_null()`.
   `field!(Type: name)` is a compile-checked attribute name, e.g. for sorting.
 
+### Performance
+
+- The in-memory layer answers a primary-key lookup (`get`, key-set loads)
+  directly instead of scanning, and filters rows before cloning them: a `get`
+  over 1,000 rows went from 349 µs to 1.8 µs, a filtered read from 411 µs to
+  119 µs. Benchmarks live in `benches/pipeline.rs` (`cargo bench`).
+- Each resource's actions are built once, when the domain is built, instead of
+  on every call.
+
 ### Documentation
 
 - New `QUICKSTART.md`: a step-by-step guide (resources, CRUD, filtering,
@@ -170,6 +179,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   data layer: both now always come from the context.
 - Fixed an update being able to change a row's primary key, leaving two rows
   with one key; it now fails with `Error::Invalid`.
+- Fixed the default id generator handing out `{resource}-{n}` counter ids that
+  restart at 0 in every domain: after a restart against a persistent store, or
+  with two instances, creates collided with existing rows. `DefaultIdGenerator`
+  now produces random UUID v4 strings, as documented.
+- A typed read of a null value into a non-`Option` field (most often a field a
+  policy hid) now names the field and says to make it an `Option`.
 - Fixed `Filter::matches` treating an empty `is_in` list as unknown for a null
   attribute; it is false, as in SQL. Found by a new property test that checks
   `Filter::matches` against SQLite over thousands of random filters.

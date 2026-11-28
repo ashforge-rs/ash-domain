@@ -317,8 +317,7 @@ impl Domain {
         mut query: Query,
     ) -> Result<(Vec<Record>, Query, ReadReport)> {
         self.ensure_registered(R::NAME)?;
-        let actions = R::actions();
-        let def = find_action(&actions, R::NAME, action, ActionKind::Read)?;
+        let def = find_action(self.actions_of(R::NAME), R::NAME, action, ActionKind::Read)?;
         query.resource = R::NAME.to_string();
         let actor = ctx.actor().cloned();
         // Shape checks on the request itself, before anything observable: these
@@ -922,14 +921,10 @@ impl Domain {
     /// [`ReadRequest`](crate::ReadRequest) builder's default — so policies have
     /// one conventional name to match against.
     pub(crate) fn default_read_action(&self, resource: &str) -> String {
-        self.resource(resource)
-            .and_then(|r| {
-                r.actions()
-                    .into_iter()
-                    .find(|a| a.kind == ActionKind::Read)
-                    .map(|a| a.name)
-            })
-            .unwrap_or_else(|| "read".to_string())
+        self.actions_of(resource)
+            .iter()
+            .find(|a| a.kind == ActionKind::Read)
+            .map_or_else(|| "read".to_string(), |a| a.name.clone())
     }
 }
 

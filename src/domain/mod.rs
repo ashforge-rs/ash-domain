@@ -91,6 +91,9 @@ pub struct Domain {
     resources: Arc<HashMap<String, Arc<dyn ErasedResource>>>,
     extensions: Arc<Vec<Arc<dyn Extension>>>,
     emitter: Emitter,
+    /// Each resource's declared actions, built once so a call doesn't rebuild
+    /// `Resource::actions()` (and every step it allocates).
+    actions: Arc<HashMap<String, Vec<ActionDef>>>,
     stagers: Arc<Vec<Arc<dyn crate::event::EventStager>>>,
     policies: Arc<PolicySet>,
     clock: Arc<dyn Clock>,
@@ -155,6 +158,10 @@ impl Domain {
             }
         }
         validate_resources(&resources)?;
+        let actions = resources
+            .iter()
+            .map(|(name, r)| (name.clone(), r.actions()))
+            .collect();
         validate_policies(&resources, &config.policies)?;
 
         // The out-of-band emitter fans out to the same registered handlers as the
@@ -169,6 +176,7 @@ impl Domain {
             resources: Arc::new(resources),
             extensions: Arc::new(config.extensions),
             emitter,
+            actions: Arc::new(actions),
             stagers: Arc::new(config.event_stagers),
             policies: Arc::new(config.policies),
             clock: config.clock,
@@ -419,7 +427,7 @@ impl Domain {
         ctx: &mut Context<impl Store>,
         input: impl IntoRecord,
     ) -> Result<R::Data> {
-        let action = default_action::<R>(ActionKind::Create)?;
+        let action = self.default_action::<R>(ActionKind::Create)?;
         self.run::<R>(ctx, &action, ActionInput::create(input.into_record()?))
             .await?
             .into_data()
@@ -434,7 +442,7 @@ impl Domain {
         ctx: &mut Context<impl Store>,
         rows: impl IntoIterator<Item = impl IntoRecord>,
     ) -> Result<Vec<R::Data>> {
-        let action = default_action::<R>(ActionKind::Create)?;
+        let action = self.default_action::<R>(ActionKind::Create)?;
         let rows = rows
             .into_iter()
             .map(IntoRecord::into_record)
@@ -452,7 +460,7 @@ impl Domain {
         id: impl Into<Value>,
         input: impl IntoRecord,
     ) -> Result<R::Data> {
-        let action = default_action::<R>(ActionKind::Update)?;
+        let action = self.default_action::<R>(ActionKind::Update)?;
         self.run::<R>(ctx, &action, ActionInput::update(id, input.into_record()?))
             .await?
             .into_data()
@@ -465,7 +473,7 @@ impl Domain {
         ctx: &mut Context<impl Store>,
         id: impl Into<Value>,
     ) -> Result<()> {
-        let action = default_action::<R>(ActionKind::Destroy)?;
+        let action = self.default_action::<R>(ActionKind::Destroy)?;
         self.run::<R>(ctx, &action, ActionInput::destroy(id))
             .await?;
         Ok(())
@@ -519,8 +527,7 @@ impl Domain {
             return Err(Error::Closing(R::NAME.to_string()));
         }
         self.ensure_registered(R::NAME)?;
-        let actions = R::actions();
-        let def = find_action_any(&actions, R::NAME, action)?;
+        let def = find_action_any(self.actions_of(R::NAME), R::NAME, action)?;
 
         // Root span for the whole action; each pipeline stage below emits an
         // event that nests inside it. Fields are structure only (names + kind),
@@ -648,15 +655,23 @@ impl Domain {
 
 /// The name of the first action of `kind` that `R` declares — the action the
 /// typed verbs ([`Domain::create`] and friends) run.
-fn default_action<R: Resource>(kind: ActionKind) -> Result<String> {
-    R::actions()
-        .into_iter()
-        .find(|a| a.kind == kind)
-        .map(|a| a.name)
-        .ok_or_else(|| Error::UnknownAction {
-            resource: R::NAME.to_string(),
-            action: kind.as_str().to_string(),
-        })
+impl Domain {
+    fn default_action<R: Resource>(&self, kind: ActionKind) -> Result<String> {
+        self.actions_of(R::NAME)
+            .iter()
+            .find(|a| a.kind == kind)
+            .map(|a| a.name.clone())
+            .ok_or_else(|| Error::UnknownAction {
+                resource: R::NAME.to_string(),
+                action: kind.as_str().to_string(),
+            })
+    }
+
+    /// The actions `resource` declares (empty for an unregistered resource,
+    /// which callers reject separately).
+    pub(super) fn actions_of(&self, resource: &str) -> &[ActionDef] {
+        self.actions.get(resource).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// Find an action by name and kind in a resource's declared actions.

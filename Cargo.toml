@@ -120,6 +120,7 @@ async-trait = "0.1"
 # The `todo_sqlite` example implements the `DataLayer` trait over a real SQLite
 # database. Bundled driver, no system libsqlite3 needed.
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros"] }
+criterion = { version = "0.5", features = ["async_tokio"] }
 
 [[example]]
 name = "sandbox_side_effect"
@@ -134,3 +135,8 @@ required-features = ["sandbox"]
 [workspace]
 members = ["ash-domain-macros"]
 
+
+[[bench]]
+name = "pipeline"
+harness = false
+required-features = ["derive"]

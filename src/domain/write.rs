@@ -470,8 +470,12 @@ impl Domain {
         action: &str,
         input: Record,
     ) -> Result<Value> {
-        let actions = R::actions();
-        let def = find_action(&actions, R::NAME, action, ActionKind::Generic)?;
+        let def = find_action(
+            self.actions_of(R::NAME),
+            R::NAME,
+            action,
+            ActionKind::Generic,
+        )?;
         let handler = def
             .handler
             .clone()

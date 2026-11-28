@@ -664,6 +664,17 @@ fn build_fields(
                             ::std::format!("missing field `{}`", #field_name),
                         )
                     })?;
+                    // A null here is most often a field a policy hid from this
+                    // caller; say so, since the fix is to make the field optional.
+                    if __v.is_null() {
+                        return ::std::result::Result::Err(::ash_domain::Error::Serialization(
+                            ::std::format!(
+                                "field `{}` is null; a field that can be null, including one a \
+                                 policy may hide from the caller, must be an `Option`",
+                                #field_name
+                            ),
+                        ));
+                    }
                     #read_inner
                 }
             }

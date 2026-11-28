@@ -75,7 +75,9 @@ writable unless a policy forbids it. Denying every field by default would hide
 primary keys and break every read.
 
 - A field the caller may not **see** comes back as `null`, and
-  `.with_report()` lists what was hidden.
+  `.with_report()` lists what was hidden. On a derived struct, declare any
+  field a policy may hide as an `Option`; a plain field can't hold the null,
+  and the read fails with an error saying so.
 - A field the caller may not **set** fails the whole write. It is never
   silently dropped.
 - A field the caller may not see can't be used to probe its value: filters

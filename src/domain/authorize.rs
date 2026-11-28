@@ -52,8 +52,7 @@ impl Domain {
         params: Record,
     ) -> Result<Explanation> {
         self.ensure_registered(R::NAME)?;
-        let actions = R::actions();
-        let def = find_action_any(&actions, R::NAME, action)?;
+        let def = find_action_any(self.actions_of(R::NAME), R::NAME, action)?;
         if !def.kind.is_write() {
             return Err(Error::UnknownAction {
                 resource: R::NAME.to_string(),
@@ -89,8 +88,7 @@ impl Domain {
         mut query: Query,
     ) -> Result<Explanation> {
         self.ensure_registered(R::NAME)?;
-        let actions = R::actions();
-        let _def = find_action(&actions, R::NAME, action, ActionKind::Read)?;
+        let _def = find_action(self.actions_of(R::NAME), R::NAME, action, ActionKind::Read)?;
         query.resource = R::NAME.to_string();
 
         let tenant_strategy = R::tenant();

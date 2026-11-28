@@ -21,8 +21,16 @@ use crate::error::{Error, Result};
 use crate::query::{Query, SortDirection};
 use crate::value::{Record, Value, value_key};
 
-/// resource name → (primary-key string → record)
-type Tables = HashMap<String, HashMap<String, Record>>;
+/// One resource's rows, keyed by the string form of their primary key.
+#[derive(Default)]
+struct Table {
+    /// The primary-key attribute, learned from the first `create`.
+    pk: String,
+    rows: HashMap<String, Record>,
+}
+
+/// resource name → table
+type Tables = HashMap<String, Table>;
 
 /// An in-memory data layer.
 #[derive(Default, Clone)]
@@ -92,6 +100,7 @@ impl DataLayer for InMemoryDataLayer {
             .get_mut(resource)
             .ok_or_else(|| Error::NotFound(format!("{resource}/{key}")))?;
         let record = table
+            .rows
             .get_mut(&key)
             .ok_or_else(|| Error::NotFound(format!("{resource}/{key}")))?;
         let current = record.get(version_attribute);
@@ -124,27 +133,57 @@ fn create_in(tables: &mut Tables, resource: &str, pk: &str, record: Record) -> R
         .map(value_key)
         .ok_or_else(|| Error::invalid(format!("record is missing primary key `{pk}`")))?;
     let table = tables.entry(resource.to_string()).or_default();
-    if table.contains_key(&key) {
+    if table.pk.is_empty() {
+        table.pk = pk.to_string();
+    }
+    if table.rows.contains_key(&key) {
         return Err(Error::invalid(format!(
             "record `{key}` already exists in `{resource}`"
         )));
     }
-    table.insert(key, record.clone());
+    table.rows.insert(key, record.clone());
     Ok(record)
 }
 
 fn read_in(tables: &Tables, query: &Query) -> Vec<Record> {
-    let records: Vec<Record> = tables
-        .get(&query.resource)
-        .map(|t| t.values().cloned().collect())
-        .unwrap_or_default();
+    let Some(table) = tables.get(&query.resource) else {
+        return Vec::new();
+    };
+    let matches = |r: &&Record| query.filter.as_ref().is_none_or(|f| f.matches(r));
+    // A filter that pins the primary key to a set of values (a `get`, a
+    // key-set load) is answered by lookups instead of a scan. The full filter
+    // is still checked on each row found.
+    let records: Vec<Record> = match key_set(query.filter.as_ref(), &table.pk) {
+        Some(keys) => {
+            let mut seen = std::collections::HashSet::new();
+            keys.iter()
+                .map(value_key)
+                .filter(|k| seen.insert(k.clone()))
+                .filter_map(|k| table.rows.get(&k))
+                .filter(matches)
+                .cloned()
+                .collect()
+        }
+        None => table.rows.values().filter(matches).cloned().collect(),
+    };
     apply(query, records)
+}
+
+/// The values a filter pins the primary key to, if it does: `pk IN (…)`, alone
+/// or as one conjunct of an `AND`.
+fn key_set<'a>(filter: Option<&'a crate::Filter>, pk: &str) -> Option<&'a [Value]> {
+    use crate::Filter;
+    match filter? {
+        Filter::In { attribute, values } if attribute == pk => Some(values),
+        Filter::And(fs) => fs.iter().find_map(|f| key_set(Some(f), pk)),
+        _ => None,
+    }
 }
 
 fn get_in(tables: &Tables, resource: &str, id: &Value) -> Option<Record> {
     tables
         .get(resource)
-        .and_then(|t| t.get(&value_key(id)))
+        .and_then(|t| t.rows.get(&value_key(id)))
         .cloned()
 }
 
@@ -154,6 +193,7 @@ fn update_in(tables: &mut Tables, resource: &str, id: &Value, changes: &Record) 
         .get_mut(resource)
         .ok_or_else(|| Error::NotFound(format!("{resource}/{key}")))?;
     let record = table
+        .rows
         .get_mut(&key)
         .ok_or_else(|| Error::NotFound(format!("{resource}/{key}")))?;
     for (field, value) in changes.iter() {
@@ -164,18 +204,15 @@ fn update_in(tables: &mut Tables, resource: &str, id: &Value, changes: &Record) 
 
 fn destroy_in(tables: &mut Tables, resource: &str, id: &Value) {
     if let Some(table) = tables.get_mut(resource) {
-        table.remove(&value_key(id));
+        table.rows.remove(&value_key(id));
     }
 }
 
 // ── applying the query contract ───────────────────────────────────────────────
 
-/// Apply the query to `records`: filter, then order and resume, then offset,
-/// then the row bound.
+/// Apply the rest of the query to the already-filtered `records`: order and
+/// resume, then offset, then the row bound.
 fn apply(query: &Query, mut records: Vec<Record>) -> Vec<Record> {
-    if let Some(filter) = &query.filter {
-        records.retain(|r| filter.matches(r));
-    }
     records = apply_core_order(query, records);
     if let Some(offset) = query.offset {
         let offset = (offset as usize).min(records.len());
