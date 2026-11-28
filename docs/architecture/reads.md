@@ -44,8 +44,8 @@ A `Filter` is a small, SQL-shaped condition: comparisons (`eq`, `ne`, `lt`,
   data layer can therefore treat attribute names as safe column names.
 - **Relationship filters** (`Filter::related("comments", …)`) are resolved by
   the domain before the store runs, so stores never deal with relationships.
-  The related rows are read under the caller's tenant. They are *not* checked
-  against the related resource's read policies.
+  The related rows are read like a direct read of the related resource: under
+  the caller's tenant, and only if the caller may read that resource.
 
 `Query::params` is the one free-form part of a query: inputs for the action's
 `Preparation` steps, such as a search term. Data layers ignore it.
@@ -75,9 +75,23 @@ There are two ways to page:
   row, so a page can repeat or miss one.
 
 Both need a sort order, and a query can't use both at once. Both report
-whether more rows follow without an extra request. A cursor is built from the
-rows before hidden fields are removed, so hiding a sort field never moves where
-the next page starts.
+whether more rows follow without an extra request.
+
+## Filtering and sorting on hidden fields
+
+A caller who can't see a field mustn't learn it by filtering or sorting on it.
+
+- **Filtering:** a hidden field counts as unknown, the way SQL treats a null.
+  A row is returned only if the caller's filter is still definitely true. A
+  `salary > 100` filter therefore returns no row whose salary the caller can't
+  see, and `.with_report()` counts the rows held back (`withheld`).
+- **Paging past withheld rows:** a page keeps reading until it is full, so
+  withheld rows never end paging early, and a cursor never points at one.
+- **Sorting** by a field that is hidden on any returned row fails with
+  `Forbidden`, because the order alone would reveal the values.
+
+Filters added by the action's own `Preparation` steps, and the tenant filter,
+are trusted and unaffected.
 
 ## Relationship loads, aggregates, computed fields
 

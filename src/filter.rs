@@ -285,6 +285,11 @@ impl Filter {
                 compare_values(actual, value).map(|ord| op.holds(ord))
             }
             Self::In { attribute, values } => {
+                // An empty list is false even for a null attribute, as in SQL:
+                // there is nothing the value could be equal to.
+                if values.is_empty() {
+                    return Some(false);
+                }
                 let actual = present(record, attribute)?;
                 let mut unknown = false;
                 for v in values {
@@ -453,6 +458,12 @@ mod tests {
         assert!(Filter::is_in("title", ["a", "b"]).matches(&r));
         assert!(!Filter::is_in("title", ["b"]).matches(&r));
         assert!(!Filter::is_in("title", Vec::<Value>::new()).matches(&r));
+        // …even for a null attribute, so its negation matches.
+        assert!(
+            Filter::is_in("owner", Vec::<Value>::new())
+                .not()
+                .matches(&r)
+        );
         // A null in the list makes a non-match unknown, as in SQL.
         let with_null = Filter::is_in("title", [Value::from("b"), Value::Null]);
         assert!(!with_null.matches(&r));

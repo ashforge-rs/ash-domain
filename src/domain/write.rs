@@ -254,6 +254,20 @@ impl Domain {
         // Hold any acquired locks until the action ends (dropped on return/error).
         let _holds = self.run_before(&mut cs).await?;
         trace_event!(&self.trace_gate, "before_action");
+        // A row's identity is fixed: an update that would change its primary key
+        // (from the caller's input, a change, or an extension) would leave two
+        // rows claiming one key and the original unreachable.
+        if let Some(new_id) = cs.data.get(&pk)
+            && *new_id != id
+        {
+            return Err(Error::invalid_field(
+                pk.as_str(),
+                format!(
+                    "the primary key of `{}` can't be changed by an update",
+                    R::NAME
+                ),
+            ));
+        }
         // The core validates no attributes itself; run the action's registered
         // Validations here — after changes, before_action, and authorization, so
         // a denied caller never learns whether their input was valid.

@@ -157,6 +157,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed relationship filters reading the related resource without tenant
   scoping, which let another tenant's rows decide which rows matched.
 - The SQLite example no longer builds SQL from caller-supplied column names.
+- Fixed hidden fields leaking through filters: a caller could filter on a field
+  hidden from them (`salary > 100`) and learn its value from which rows came
+  back. A hidden field now counts as unknown in the caller's filter, rows whose
+  match depended on it are withheld (`ReadReport::withheld`), and sorting by a
+  field hidden on a returned row is refused. Paging by a hidden sort key used
+  to return an empty next page silently.
+- Fixed relationship filters skipping the related resource's read policies:
+  `Filter::related` now requires the caller may read the related resource, and
+  applies its field rules.
+- Fixed a caller-supplied `Query::across_tenants` / `Query::tenant` reaching the
+  data layer: both now always come from the context.
+- Fixed an update being able to change a row's primary key, leaving two rows
+  with one key; it now fails with `Error::Invalid`.
+- Fixed `Filter::matches` treating an empty `is_in` list as unknown for a null
+  attribute; it is false, as in SQL. Found by a new property test that checks
+  `Filter::matches` against SQLite over thousands of random filters.
 - Fixed relationship loads, many-to-many join hops and aggregates reading the
   related resource without tenant scoping: loading a relationship returned
   other tenants' related rows in full, and aggregates counted them. These reads

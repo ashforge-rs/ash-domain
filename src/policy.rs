@@ -944,6 +944,16 @@ impl PolicyNode {
 pub struct ReadReport {
     /// One entry per (row index, attribute) that was redacted.
     pub redactions: Vec<Redaction>,
+    /// Rows that matched the caller's filter but were **withheld**, because the
+    /// match depended on a field hidden from the caller on that row. Returning
+    /// them would reveal the hidden value (a `salary > 100` filter that returns
+    /// a row says what its salary is), so the domain treats the hidden field as
+    /// unknown — as SQL treats a null — and leaves the row out.
+    pub withheld: usize,
+    /// Where the next window of the read would start, in sort order — the last
+    /// row the layer returned, withheld or not. Internal: it may point at a
+    /// withheld row, so it is never handed to the caller.
+    pub(crate) resume: Option<crate::query::Cursor>,
 }
 
 impl ReadReport {

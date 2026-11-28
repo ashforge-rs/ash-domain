@@ -59,6 +59,12 @@ impl Domain {
         ctx_tenant: Option<&Value>,
         cross_tenant: bool,
     ) -> Result<()> {
+        // The tenant and the cross-tenant flag come from the context, never from
+        // the caller's query: a caller who set them could otherwise skip the
+        // tenant check on returned rows, or ask a partitioned store for every
+        // tenant's rows.
+        query.tenant = None;
+        query.across_tenants = false;
         if strategy.is_none() {
             return Ok(());
         }

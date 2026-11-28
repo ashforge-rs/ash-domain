@@ -207,6 +207,11 @@ impl Domain {
         DomainBuilder::new()
     }
 
+    /// The row ceiling applied to unbounded reads, if any.
+    pub(crate) fn max_rows(&self) -> Option<std::num::NonZeroU32> {
+        self.max_rows
+    }
+
     /// Turn **execution-trace emission on** for this domain (and every clone of
     /// it — the gate is shared).
     ///

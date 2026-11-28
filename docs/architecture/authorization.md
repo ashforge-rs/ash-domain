@@ -78,6 +78,9 @@ primary keys and break every read.
   `.with_report()` lists what was hidden.
 - A field the caller may not **set** fails the whole write. It is never
   silently dropped.
+- A field the caller may not see can't be used to probe its value: filters
+  treat it as unknown, and sorting by it is refused. See
+  [Reads](reads.md#filtering-and-sorting-on-hidden-fields).
 
 `.permissive()` on the builder allows every operation no policy matches. Use it
 for tests and prototypes, or when access is enforced somewhere else.

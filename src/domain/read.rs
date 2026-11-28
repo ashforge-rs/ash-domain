@@ -328,6 +328,11 @@ impl Domain {
         if let Some(filter) = &query.filter {
             validate_filter(filter, &R::attributes(), &R::relationships(), R::NAME)?;
         }
+        // What the *caller* filtered and sorted on, before the tenant predicate
+        // and the action's own preparations (trusted code that may legitimately
+        // narrow by fields the caller cannot see) are added.
+        let caller_filter: Option<Filter> = query.filter.clone();
+        let caller_sort: Vec<String> = query.sort.iter().map(|k| k.attribute.clone()).collect();
 
         // A read span of its own: `read_records` is reached both through
         // `run` (nesting under its span) and directly via
@@ -389,9 +394,24 @@ impl Domain {
         // actor from seeing, and record what was hidden. Runs after extensions
         // so it has the final row values.
         let attrs = R::attributes();
-        let report = self
+        let mut report = self
             .redact_records(R::NAME, action, &attrs, actor.as_ref(), &mut records)
             .await?;
+        refuse_hidden_sort(&report, &caller_sort, R::NAME)?;
+        report.resume = resume_after(&records, &query);
+        if let Some(caller) = caller_filter
+            && hides_a_filtered_field(&report, &caller)
+        {
+            // Relationship parts of the caller's filter are resolved again
+            // only here, in the rare case a row hides a field the caller
+            // filtered on.
+            let caller = if caller.has_related() {
+                self.resolve_related(ctx, R::NAME, caller).await?
+            } else {
+                caller
+            };
+            withhold_hidden_matches(&mut records, &mut report, &caller);
+        }
         trace_event!(
             &self.trace_gate,
             "redacted",
@@ -579,8 +599,9 @@ impl Domain {
             &rel.destination,
         )?;
 
+        let inner = self.resolve_related(ctx, &rel.destination, filter).await?;
         let mut dest_query = Query::new(&rel.destination);
-        dest_query.filter = Some(self.resolve_related(ctx, &rel.destination, filter).await?);
+        dest_query.filter = Some(inner.clone());
         self.scope_read_by_tenant(
             &mut dest_query,
             destination.tenant().as_ref(),
@@ -589,7 +610,24 @@ impl Domain {
             ctx.is_cross_tenant(),
         )?;
 
-        let dest_rows = self.execute_query(ctx, &dest_query).await?;
+        // The related rows decide which source rows match, so the caller must be
+        // allowed to read them, and a match may not rest on a field hidden from
+        // the caller — exactly the rules of a direct read of the destination.
+        let actor = ctx.actor().cloned();
+        let dest_action = self.default_read_action(&rel.destination);
+        self.authorize_read(&rel.destination, &dest_action, &dest_query, actor.as_ref())
+            .await?;
+        let mut dest_rows = self.execute_query(ctx, &dest_query).await?;
+        let mut report = self
+            .redact_records(
+                &rel.destination,
+                &dest_action,
+                &destination.attributes(),
+                actor.as_ref(),
+                &mut dest_rows,
+            )
+            .await?;
+        withhold_hidden_matches(&mut dest_rows, &mut report, &inner);
         let mut keys = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for row in &dest_rows {
@@ -951,6 +989,91 @@ pub(super) fn distinct_source_keys(records: &[Record], attribute: &str) -> Vec<V
         }
     }
     values
+}
+
+/// Refuse a read sorted by a field hidden from the caller on some returned row:
+/// the order alone would reveal the hidden values, and a page cursor built from
+/// a hidden (nulled) sort key cannot resume.
+fn refuse_hidden_sort(report: &ReadReport, sort: &[String], resource: &str) -> Result<()> {
+    match report
+        .redactions
+        .iter()
+        .find(|r| sort.contains(&r.attribute))
+    {
+        Some(r) => Err(Error::Forbidden(format!(
+            "cannot sort `{resource}` by `{}`: it is hidden from this caller on some rows",
+            r.attribute
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Whether some returned row hides a field the caller's filter names.
+fn hides_a_filtered_field(report: &ReadReport, filter: &Filter) -> bool {
+    let named = filter.attributes();
+    report
+        .redactions
+        .iter()
+        .any(|r| named.contains(&r.attribute.as_str()))
+}
+
+/// Where the next window of this read starts: after the last returned row, in
+/// the query's sort order. Internal to the domain (see `ReadRequest::page`).
+fn resume_after(records: &[Record], query: &Query) -> Option<crate::query::Cursor> {
+    if query.sort.is_empty() {
+        return None;
+    }
+    let last = records.last()?;
+    query
+        .sort
+        .iter()
+        .map(|k| last.get(&k.attribute).cloned())
+        .collect::<Option<Vec<_>>>()
+        .map(crate::query::Cursor::from_keys)
+}
+
+/// Withhold rows whose match depended on a field hidden from the caller (see
+/// [`ReadReport::withheld`]): with hidden fields read as unknown, as SQL reads a
+/// null, the filter must still be definitely true for the row to be returned.
+/// A row that matches regardless of the hidden value reveals nothing and stays.
+/// The report's redactions are re-indexed to the rows that remain.
+fn withhold_hidden_matches(records: &mut Vec<Record>, report: &mut ReadReport, filter: &Filter) {
+    let named = filter.attributes();
+    let suspect: std::collections::HashSet<usize> = report
+        .redactions
+        .iter()
+        .filter(|r| named.contains(&r.attribute.as_str()))
+        .map(|r| r.row)
+        .collect();
+    let withheld: std::collections::HashSet<usize> = suspect
+        .into_iter()
+        .filter(|&row| !filter.matches(&records[row]))
+        .collect();
+    if withheld.is_empty() {
+        return;
+    }
+    let mut new_index = Vec::with_capacity(records.len());
+    let mut next = 0;
+    for row in 0..records.len() {
+        new_index.push((!withheld.contains(&row)).then(|| {
+            next += 1;
+            next - 1
+        }));
+    }
+    let mut row = 0;
+    records.retain(|_| {
+        let keep = new_index[row].is_some();
+        row += 1;
+        keep
+    });
+    report.redactions.retain_mut(|r| match new_index[r.row] {
+        Some(i) => {
+            r.row = i;
+            true
+        }
+        None => false,
+    });
+    report.withheld += withheld.len();
 }
 
 /// Check a filter names only declared attributes of `resource`, and that each

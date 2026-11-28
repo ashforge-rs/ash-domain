@@ -495,14 +495,56 @@ impl<'a, R: Resource, B: Store> ReadRequest<'a, R, B, NoLoad, NoReport> {
     /// ```
     pub async fn page(self) -> Result<Page<R::Data>> {
         let sort = self.sort.clone();
-        let (domain, ctx, action, query) = self.parts()?;
-        let limit = query.limit;
-        let (records, _, _) = domain.read_records::<R>(ctx, &action, query).await?;
-        // The cursor is built from the *raw* rows, before conversion: a sort key
-        // the caller may not read is still a valid position, and redaction must
-        // not silently move where the next page starts.
-        let cursor = Page::<R::Data>::cursor_for(&records, &sort, limit);
-        let rows = records
+        let (domain, ctx, action, mut query) = self.parts()?;
+        let Some(limit) = query.limit else {
+            // No page size: the whole result set comes back, so there is no
+            // next page.
+            let (records, _, _) = domain.read_records::<R>(ctx, &action, query).await?;
+            let rows = records
+                .iter()
+                .map(R::Data::from_record)
+                .collect::<Result<_>>()?;
+            return Ok(Page { rows, cursor: None });
+        };
+
+        // Rows withheld from the caller (see `ReadReport::withheld`) leave gaps.
+        // Fill the page by reading on past them internally, so the caller never
+        // sees where a withheld row sits and paging never stops early. The extra
+        // reading is bounded by the domain's row ceiling.
+        let budget = domain.max_rows().map_or(u64::MAX, |m| u64::from(m.get()));
+        let mut scanned: u64 = 0;
+        let mut kept: Vec<crate::value::Record> = Vec::new();
+        let more = loop {
+            let window = limit - kept.len() as u32;
+            query.limit = Some(window);
+            let (records, _, report) = domain
+                .read_records::<R>(ctx, &action, query.clone())
+                .await?;
+            let returned = (records.len() + report.withheld) as u64;
+            kept.extend(records);
+            let window_full = returned >= u64::from(window);
+            if !window_full || kept.len() as u32 >= limit || report.withheld == 0 {
+                break window_full;
+            }
+            scanned += returned;
+            if scanned > budget {
+                return Err(Error::Unsupported(format!(
+                    "a page of `{}` skipped more than the domain's row ceiling of rows \
+                     hidden from this caller: narrow the filter",
+                    R::NAME
+                )));
+            }
+            query.after = report.resume;
+        };
+
+        // The cursor is the last row the caller received, so it carries only
+        // values the caller may see (a hidden sort key was already refused).
+        let cursor = if more {
+            Page::<R::Data>::cursor_for(&kept, kept.len(), &sort, Some(limit))
+        } else {
+            None
+        };
+        let rows = kept
             .iter()
             .map(R::Data::from_record)
             .collect::<Result<Vec<_>>>()?;
@@ -573,11 +615,12 @@ impl<'a, R: Resource, B: Store> ReadRequest<'a, R, B, NoLoad, NoReport> {
         self.limit = Some(u32::try_from(probe).unwrap_or(u32::MAX));
 
         let (domain, ctx, action, query) = self.parts()?;
-        let (mut records, _, _) = domain.read_records::<R>(ctx, &action, query).await?;
+        let (mut records, _, report) = domain.read_records::<R>(ctx, &action, query).await?;
 
         // A probe row came back ⇒ the result set continues past this page. Drop
         // it: the caller asked for `size` rows and must not receive `size + 1`.
-        let has_more = records.len() as u64 > u64::from(size);
+        // Withheld rows count, so withholding never hides that more follow.
+        let has_more = (records.len() + report.withheld) as u64 > u64::from(size);
         records.truncate(size as usize);
         debug_assert!(
             records.len() as u64 <= u64::from(size),
@@ -688,6 +731,7 @@ impl<T> Page<T> {
     /// knows. An unsorted read has no position to describe and yields `None`.
     fn cursor_for(
         records: &[crate::value::Record],
+        matched: usize,
         sort: &[crate::query::SortKey],
         limit: Option<u32>,
     ) -> Option<crate::query::Cursor> {
@@ -696,8 +740,8 @@ impl<T> Page<T> {
         }
         let last = records.last()?;
         // Short page ⇒ end of the set. With no limit the whole set came back,
-        // which is likewise the end.
-        let full = limit.is_some_and(|l| records.len() as u64 >= u64::from(l));
+        // which is likewise the end. `matched` includes withheld rows.
+        let full = limit.is_some_and(|l| matched as u64 >= u64::from(l));
         if !full {
             return None;
         }
