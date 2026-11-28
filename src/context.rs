@@ -12,11 +12,10 @@
 //!   (`create` / `read` / `update` / `destroy`) require `B: Store`, which hands
 //!   them a [`DataLayer`] to run against.
 //!
-//! Anything richer — transactions, batching, savepoints, a unit-of-work — is
-//! **the consumer's to define**: implement a [`DataLayer`] with the extra
-//! methods you need and a backend (a `Store`) that drives them, then add the
-//! lifecycle methods to *your* type. The core deliberately ships no transaction
-//! machinery, so it imposes no lifecycle you must fit.
+//! A `Store` may also open a [`Transaction`](crate::Transaction) through
+//! [`Store::begin`]; the write pipeline then runs inside it and commits at the
+//! end. Anything richer — batching, savepoints, a unit-of-work — is the
+//! consumer's to define on their own backend type.
 //!
 //! Alongside its backend, a context carries two open-ended bags any operation
 //! threaded through it can write to:

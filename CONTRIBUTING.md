@@ -17,6 +17,9 @@ Please make sure all three pass before opening a pull request.
 - Keep changes focused; one logical change per PR.
 - Add tests for new behaviour and bug fixes.
 - Update `CHANGELOG.md` under **Unreleased** for user-visible changes.
+- The code in `README.md` and `QUICKSTART.md` is mirrored in
+  `tests/readme_example.rs` and `tests/quickstart.rs`. If you change one, change
+  the other.
 
 ## Security issues
 

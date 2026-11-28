@@ -31,6 +31,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (which never matches) is rejected in favour of `field.is_null()`.
   `field!(Type: name)` is a compile-checked attribute name, e.g. for sorting.
 
+### Documentation
+
+- New `QUICKSTART.md`: a step-by-step guide (resources, CRUD, filtering,
+  behaviour, authorization, multitenancy, a real database), compiled and run as
+  `tests/quickstart.rs`.
+- `README.md`, `ARCHITECTURE.md` and the crate-level docs rewritten for the new
+  API.
+
 ### Changed (breaking)
 
 - `ActionKind::Write` is replaced by `Create`, `Update` and `Destroy`, and

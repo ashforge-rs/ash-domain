@@ -168,7 +168,7 @@ that need it, without the core growing a delivery engine.
 stage → authorize → before_action (+locks) → validate
       → persist (through the txn)
       → after_action (extensions)
-      → stage (event handlers, THROUGH THE SAME TXN)   ← new
+      → stage (event stagers, THROUGH THE SAME TXN)   ← new
       → commit                                          ← the durable point
       → handle (event handlers, post-commit best-effort)
       → return
@@ -184,7 +184,7 @@ stage → authorize → before_action (+locks) → validate
   cannot record the event fails the action rather than leaving a committed row
   nothing announced. That is the opposite of `handle`, which cannot undo
   anything, and it is the whole reason to stage.
-- **No silent downgrade.** A handler declares `stages() -> true`. If the `Store`
+- **No silent downgrade.** Registering an `EventStager` declares the dependency. If the `Store`
   offers no transaction, the write fails with `Unsupported` at `begin`, before
   anything is persisted — never a quiet fallback to best-effort delivery for a
   deployment that asked for atomicity.

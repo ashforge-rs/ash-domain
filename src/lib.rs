@@ -2,139 +2,75 @@
 //!
 //! **Model your domain, derive the rest.**
 //!
-//! `ash-domain` is a declarative, resource-oriented application core for Rust.
-//! Where the `ash-*` ecosystem provides *satellite* primitives (`ash-fsm`,
-//! `ash-flow`, `ash-time`, …), `ash-domain` is the **planet they orbit**: you
-//! declare a [`Resource`] once — its attributes, relationships, and actions —
-//! and persistence, a uniform action pipeline, and extension hooks are derived
-//! from that single definition.
+//! `ash-domain` is the core of a Rust application, built around **resources**.
+//! Declare a [`Resource`] once, as a struct, together with its actions,
+//! validations and access rules. Every create, read, update and delete then
+//! runs through the same pipeline: authorization first, then your behaviour,
+//! then storage.
 //!
-//! ## The model
+//! ```
+//! use std::sync::Arc;
+//!
+//! use ash_domain::datalayer::memory::InMemoryDataLayer;
+//! use ash_domain::{Context, Domain, Resource, filter, record};
+//!
+//! #[derive(Resource, Default, Debug)]
+//! struct Todo {
+//!     #[attribute(primary_key)]
+//!     id: String,
+//!     title: String,
+//!     #[attribute(default = false)]
+//!     done: bool,
+//! }
+//!
+//! # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+//! // Authorization is default-deny; `permissive()` opts out for this example.
+//! let domain = Domain::builder().register::<Todo>().permissive().build();
+//! let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
+//!
+//! let todo = domain.create::<Todo>(&mut ctx, record! { title: "buy milk" }).await?;
+//! assert!(!todo.done);
+//!
+//! let open: Vec<Todo> = domain.read::<Todo>(&ctx).filter(filter!(Todo: !done)).await?;
+//! assert_eq!(open.len(), 1);
+//! # Ok::<(), ash_domain::Error>(())
+//! # }).unwrap();
+//! ```
+//!
+//! The repository's `QUICKSTART.md` walks through a complete service step by
+//! step, and `ARCHITECTURE.md` explains how the pipeline works.
+//!
+//! ## The pieces
 //!
 //! | Concept | What it is |
 //! |---------|-----------|
-//! | [`Resource`] | a domain entity: [`Attribute`]s, [`Relationship`]s, and [`ActionDef`]s |
-//! | [`ActionKind`] | `Read` / `Create` / `Update` / `Destroy` / `Generic` |
-//! | pipeline | composable [`Preparation`] · [`Change`] · [`Validation`] · [`GenericHandler`] |
-//! | [`Changeset`] | the mutable state threaded through a write action |
-//! | [`Domain`] | the registry + executor that runs actions |
-//! | [`Context`]`<B>` | the mutable unit of work; its backend `B` decides its capabilities |
-//! | [`Store`] | the backend's persistence capability; any `Arc<`[`DataLayer`]`>` is one |
-//! | [`DataLayer`] | the pluggable storage trait, with a reference [in-memory](datalayer::memory) impl |
-//! | [`Extension`] | how `ash-*` crates attach to a resource's actions |
-//! | [`Policy`] / [`PolicySet`] | scoped authorization: gate operations and redact attribute reads |
-//! | [`Clock`] | time source ([`SystemClock`] / [`AshTimeClock`], the `ash-time` HLC) |
+//! | [`Resource`] | a domain entity — usually `#[derive(Resource)]` on a struct: attributes, relationships, actions |
+//! | [`Domain`] | the registry and executor: [`create`](Domain::create), [`read`](Domain::read), [`update`](Domain::update), [`destroy`](Domain::destroy), [`run`](Domain::run); built with [`Domain::builder`] |
+//! | [`Context`]`<B>` | one unit of work: the actor, the tenant, and a backend `B` that is usually a [`DataLayer`] |
+//! | [`ActionDef`] / [`ActionKind`] | an action: `Read` / `Create` / `Update` / `Destroy` / `Generic` |
+//! | pipeline steps | [`Preparation`] · [`Change`] · [`Validation`] · [`GenericHandler`], written as functions with [`#[change]`](macro@change) and friends |
+//! | [`Filter`] / [`Query`] | which rows a read returns, in what order and how many; [`filter!`](macro@filter) checks one at compile time |
+//! | [`Policy`] / [`PolicySet`] | authorization: default-deny, scoped to the domain, a resource, an action or an attribute |
+//! | [`DataLayer`] | storage, with a reference [in-memory](datalayer::memory) implementation and a [conformance](datalayer::conformance) check |
+//! | [`Extension`] / [`EventHandler`] / [`EventStager`] | hooks around actions, post-commit events, and the transactional outbox |
 //!
-//! ## Two convictions
+//! ## Defaults that fail safe
 //!
-//! **The context is a generic you build.** `Context<B>` carries a backend `B`
-//! of your choosing, and `B`'s trait impls decide what the context can do:
-//! persist (`B: Store`) or not. A store-less `Context<()>` has no CRUD methods —
-//! the compiler removes them, rather than a runtime error rejecting them.
-//! Richer persistence behaviour (transactions, batching, a unit-of-work) is not
-//! built in: extend [`DataLayer`] and implement `Store` for a backend of your
-//! own, giving it whatever lifecycle those semantics require.
+//! - **Authorization runs first and denies by default.** An action is
+//!   forbidden unless a policy allows it, before any validation, hook or storage
+//!   access. Running open takes an explicit `.permissive()`.
+//! - **Nothing degrades silently.** Every read is bounded: one that would pass
+//!   the row ceiling is refused, not truncated. A data layer that returns too
+//!   many rows, or rows from another tenant, fails the read.
+//! - **The core validates nothing on your behalf.** Presence, ranges and formats
+//!   are [`Validation`]s you attach to actions, not attribute metadata.
 //!
-//! **The core validates nothing on your behalf.** It runs no built-in attribute
-//! validation — no presence, range, length, or membership checks baked into
-//! attribute metadata. Every rule, from a single required field to a cross-field
-//! invariant, is the consumer's job, written the Rust way as an
-//! `impl Validation for MyType` (or a [`validate_lambda`](ActionDef::validate_lambda))
-//! that returns `Err`, registered on the write action — not configured through a
-//! DSL.
+//! ## Features
 //!
-//! ## What is implemented vs. a seam
-//!
-//! Fully built: the resource/action model, the pipeline, the [`Domain`]
-//! executor, the [`DataLayer`] trait with an **in-memory** backend (durable
-//! backends are the consumer's to `impl DataLayer for`), and one real
-//! [`Extension`] — the `ash-fsm` state-machine guard
-//! ([`extension::fsm`]). Ergonomics come from the `derive` feature (on by
-//! default): [`#[derive(Resource)]`](macro@Resource), from the workspace's
-//! `ash-domain-macros` crate, generates the [`Resource`] impl from annotated struct
-//! fields. The validated registry is available as data —
-//! [`Domain::schema`](Domain::schema), with a JSON Schema rendering — so an API
-//! description, an admin UI or a client type can be *generated* from the same
-//! declaration the executor runs. Left as documented seams: the API surfaces
-//! themselves (GraphQL/JSON servers, admin UIs) and real policy engines. There
-//! is **no distributed logic** in the core; `ash-lock` attaches as an optional
-//! extension.
-//!
-//! The shipped extensions and the HLC clock are opt-in cargo features (`fsm`,
-//! `audit`, `lock`, `hlc`; `extensions` for the three extensions at once), all
-//! **off by default** — a default build links no `ash-*` code beyond the derive
-//! macros.
-//!
-//! Reads are **bounded and ordered**: `Query::limit` caps every read (with the
-//! domain's `max_rows` ceiling filling in), `Query::sort` gives it a
-//! deterministic order, and `ReadRequest::page` turns the pair into keyset
-//! pagination whose cursor neither skips nor repeats rows. Writes to a resource
-//! that declares [`Resource::version_attribute`] are **conditional**: the update
-//! lands only if the row still holds the version the caller read, and a lost race
-//! surfaces as [`Error::Conflict`] instead of silently overwriting.
-//!
-//! Two more opt-in features: `sandbox` (a deterministic side-effect harness for
-//! tests) and `trace` (execution-trace instrumentation — `tracing` spans and
-//! per-stage events over every action, off unless the feature is built *and*
-//! [`Domain::enable_tracing`] is called, with the trace's sink chosen by the
-//! subscriber the consumer installs).
-//!
-//! ## Example
-//!
-//! ```
-//! use ash_domain::{Context, Domain, Record, Value, Query, Resource};
-//! use ash_domain::action::{ActionDef, ActionInput};
-//! use ash_domain::attribute::{Attribute, AttrType};
-//! use ash_domain::datalayer::memory::InMemoryDataLayer;
-//! use std::sync::Arc;
-//!
-//! // 1. Declare a resource — a type, resolved at compile time. It keeps the
-//! //    dynamic `Record` as its `Data`, so actions hand back a `Record`.
-//! struct Note;
-//! impl Resource for Note {
-//!     const NAME: &'static str = "note";
-//!     type Data = Record;
-//!     fn attributes() -> Vec<Attribute> {
-//!         vec![
-//!             Attribute::scalar::<String>("id"),
-//!             Attribute::scalar::<String>("title"),
-//!             Attribute { default: Some(Value::Bool(false)), ..Attribute::scalar::<bool>("done") },
-//!         ]
-//!     }
-//!     fn actions() -> Vec<ActionDef> {
-//!         vec![ActionDef::create("create"), ActionDef::read("read")]
-//!     }
-//! }
-//!
-//! let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-//! rt.block_on(async {
-//!     // 2. Build a domain from a plain config struct. Authorization is
-//!     //    default-deny, so a domain with no policies must say so explicitly
-//!     //    (`PolicySet::permissive()`); register real policies instead when
-//!     //    the domain gates access itself.
-//!     let domain = Domain::builder().register::<Note>().permissive().build();
-//!
-//!     // 3. Create the context up front over a persistence backend, then thread
-//!     //    it — `&mut` — through the actions. A bare `Arc<DataLayer>` is a `Store`.
-//!     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
-//!     let created = domain
-//!         .run::<Note>(&mut ctx, "create", ActionInput::create(Record::from_iter([("title", "hello")])))
-//!         .await
-//!         .unwrap()
-//!         .into_record()
-//!         .unwrap();
-//!     assert_eq!(created.get("title"), Some(&Value::from("hello")));
-//!     assert_eq!(created.get("done"), Some(&Value::Bool(false))); // default applied
-//!
-//!     let all = domain
-//!         .run::<Note>(&mut ctx, "read", ActionInput::read(Query::new("note")))
-//!         .await
-//!         .unwrap()
-//!         .into_records()
-//!         .unwrap();
-//!     assert_eq!(all.len(), 1);
-//! });
-//! ```
+//! `derive` (on by default) provides the derive and attribute macros. The
+//! shipped extensions (`fsm`, `audit`, `lock`), the `hlc` clock, the `sandbox`
+//! test harness, `trace` instrumentation and the `flare` supervisor adapter are
+//! all opt-in.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

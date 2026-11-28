@@ -1,5 +1,8 @@
 # Architecture
 
+> New to `ash-domain`? Start with [QUICKSTART.md](QUICKSTART.md); this document
+> explains how the pieces work and why the defaults are what they are.
+
 `ash-domain` is a resource-oriented domain framework. You declare **resources**
 (typed attributes + actions), register them in a **`Domain`**, and run actions
 through a per-request **`Context`**. Everything else — storage, authorization,
@@ -9,9 +12,10 @@ object-safe, `Send + Sync` trait. The core defines *what* each thing is and
 system clock, a UUID generator). You extend the framework by implementing a
 trait on your own type.
 
-- **Data flows as dynamic `Record`s**, not concrete user structs, so the core,
-  data layers, and every extension operate on any resource without knowing its
-  Rust type.
+- **Data flows as dynamic `Record`s** inside the pipeline, so the core, data
+  layers, and every extension operate on any resource without knowing its Rust
+  type. Your code sees typed structs at the edges: `domain.create::<Todo>(…)`
+  takes and returns a `Todo`.
 - **Resources are types, not values** — a resource's schema is associated
   `const`s and functions; you never instantiate one.
 - **`Send + Sync` throughout** — every seam trait requires it and `Domain` holds
@@ -20,8 +24,8 @@ trait on your own type.
 - **Fail-closed by default** — authorization runs before anything observable on
   every path and is **default-deny with admit-on-affirmative** (an operation is
   forbidden unless some matching policy affirmatively allows it, and any matching
-  policy may veto; running open takes an explicit `PolicySet::permissive()`), the
-  config is validated at `Domain::new`. Reads carry a typed `Filter` whose
+  policy may veto; running open takes an explicit `PolicySet::permissive()`), and
+  the configuration is validated when the domain is built. Reads carry a typed `Filter` whose
   meaning the core defines, so every data layer returns the same rows for the
   same read, and a layer that cannot execute part of one says so
   (`Error::Unsupported`) instead of degrading silently.
@@ -51,9 +55,10 @@ view, so a handler can write an outbox row in the same transaction as the write
 it announces: the row and its event commit together, and a staging failure rolls
 the write back. The core still ships no outbox table, no relay and no delivery
 machinery — it only offers the transaction it already had; publishing from the
-outbox is the consumer's process. A handler declares the dependency with
-`EventStager`, and a store that offers no transaction makes the write
-fail loudly (`Unsupported`) rather than silently downgrade the guarantee.
+outbox is the consumer's process. Registering an `EventStager`
+(`DomainBuilder::event_stager`) declares the dependency, and a store that offers
+no transaction makes the write fail loudly (`Unsupported`) rather than silently
+downgrade the guarantee.
 
 **Out of scope (by design).** The core has no **schema migration** engine: a
 resource's attributes are runtime metadata, and mapping or evolving them against a
@@ -177,8 +182,8 @@ writer can land. Without a version check the second write silently overwrites th
 first: no error, no trace, and the lost change is only discovered later, if ever.
 
 A resource opts into protection by naming its version column —
-`Resource::version_attribute`, identified **by name** exactly as `primary_key`
-is, and validated at `Domain::try_new` (declared, and integer-typed) so a typo
+`#[attribute(version)]` on a derived field, or `Resource::version_attribute` — identified **by name** exactly as `primary_key`
+is, and validated when the domain is built (declared, and integer-typed) so a typo
 fails at construction rather than quietly disabling the guarantee.
 
 The mechanism is deliberately thin. Every update on such a resource must carry
@@ -228,9 +233,11 @@ Because the method is generic over the query type, it can't ride the erased
 
 ```rust
 // The aggregation is a normal Resource — its attributes are the result columns,
-// and its Read policies gate + redact the result.
-struct TodoStatsByOwner;   // owner_id · open_count · done_count
-impl Resource for TodoStatsByOwner { /* attributes(), a Read action */ }
+// and its Read policies gate + redact the result. `read_only` gives it a single
+// `read` action instead of the CRUD set.
+#[derive(Resource, Default)]
+#[resource(name = "todo_stats_by_owner", read_only)]
+struct TodoStatsByOwner { owner_id: String, open_count: i64, done_count: i64 }
 
 // A capability the query needs; the concrete backend implements the ones it
 // supports (this is the "impl your own thing" seam — one trait per query).
@@ -396,7 +403,7 @@ flowchart TB
     W0 --> W1 --> W2 --> W3 --> W4 --> W5 --> W6 --> W7
   end
 
-  subgraph rpath["Read path — Domain::read (builder) · read · read_loaded"]
+  subgraph rpath["Read path — Domain::read (builder) · run (read action)"]
     direction TB
     R1["bind params → read<br/>Preparations · tenant scope"]
     R2["policy check: Operation (read)<br/>(default-deny)"]
@@ -411,7 +418,7 @@ flowchart TB
     direction TB
     G1["PolicySet.authorize<br/>(default-deny)"]
     G2["Extensions.before_action"]
-    G3["HandlerContext derived<br/>handler.run_ctx"]
+    G3["HandlerContext derived<br/>handler.run"]
     G4["EventHandlers → DomainEvent"]
     G1 --> G2 --> G3 --> G4
   end
@@ -513,7 +520,7 @@ Notes on the paths:
 - **`HandlerContext` exists only on the generic path** — it is derived per
   handler run and **consumed** (`complete(self)`) when the handler returns, so
   reusing a spent context is a compile error, not a runtime panic.
-- **`read_loaded` extras** (relationships, aggregates, computed fields) apply
+- **Loaded extras** (relationships, aggregates, computed fields) apply
   only when the caller asks for them; loaded relations are gated like a direct
   read of the destination resource, and an aggregate is authorized like a read
   of its destination *before* the layer is asked to compute it (push-down
@@ -534,8 +541,8 @@ Notes on the paths:
 - **Any authorize step** (`W2`, `R2`, `G1`) may be backed by an external engine behind a `Policy`;
   a backend failure fails closed as `Error::PolicyError`, distinct from a
   deliberate `Error::Forbidden`.
-- **The registry is validated at `Domain::new`** (`try_new` for the fallible
-  form): unknown relationship destinations, missing join attributes, aggregates
+- **The registry is validated when the domain is built** (`DomainBuilder::build`,
+  or `try_build` for the fallible form): unknown relationship destinations, missing join attributes, aggregates
   over undeclared relationships, name collisions, and policies scoped to
   nonexistent targets all fail at construction, not at request time.
 
@@ -546,7 +553,7 @@ Notes on the paths:
 ```mermaid
 flowchart LR
   subgraph domain_scoped["Domain-scoped · lives with the Domain"]
-    DC["DomainContext<br/>shared clients by type<br/>with() · client::&lt;T&gt;()"]
+    DC["DomainContext<br/>shared clients by type<br/>builder.client() · client::&lt;T&gt;()"]
   end
 
   subgraph request_scoped["Request-scoped · one unit of work"]
@@ -557,7 +564,7 @@ flowchart LR
     HC["HandlerContext&lt;'a&gt;<br/>domain handle · read-only actor/tenant/meta<br/>scratch bag · complete() · serialize()"]
   end
 
-  DC -->|"owned by Domain::new"| DOMAIN([Domain])
+  DC -->|"owned by the Domain"| DOMAIN([Domain])
   CTX -->|"&mut into writes/generic · &shared into reads"| DOMAIN
   DOMAIN -->|"derives on each handler run"| HC
   HC -. "client::&lt;T&gt;()" .-> DC
@@ -572,14 +579,14 @@ flowchart LR
 Solid arrows are ownership/dataflow into the domain; dashed arrows are what the
 derived handler context can *reach*.
 
-- **`DomainContext`** — built **once**, passed to `Domain::new`, owned by the
-  domain for its lifetime. Holds long-lived **shared clients** (HTTP, cache
+- **`DomainContext`** — filled **once** through `DomainBuilder::client` /
+  `closable_client`, owned by the domain for its lifetime. Holds long-lived **shared clients** (HTTP, cache
   pools, external service handles), keyed by type.
 - **`Context<B>`** — the **per-unit-of-work** handle. Request-scoped state:
   `actor`, `tenant`, correlation `id`, `meta`, a typed `Extensions` bag, and a
   backend `B` (the data layer). Created fresh per request. Writes and generic
   actions take it `&mut` (they stage into it); reads take it `&Context` (shared),
-  which is what lets `read_loaded`'s relationship loads, aggregate push-downs,
+  which is what lets a read's relationship loads, aggregate push-downs,
   and computed fields resolve concurrently.
 - **`HandlerContext<'a>`** — **derived per handler run**. Read-only view of
   actor/tenant/meta, a handle to the domain, `client::<T>()` access to the
@@ -609,6 +616,7 @@ entry point they wrap.
 #[derive(Resource, Default)]
 #[resource(name = "todo")]
 #[action(update, name = "complete", change = mark_done)]
+#[computed(name = "age_days", with = age_days)]
 struct Todo {
     #[attribute(primary_key)]
     id: String,
@@ -621,22 +629,40 @@ struct Todo {
     created_at: i64,
 }
 
-// 1b. Behavior for the custom action: a `Change` that forces `done = true`,
-//     written as a function. `#[ash_domain::change]` turns it into a type
-//     implementing `Change`, which `change = mark_done` above names.
+// 1b. Behavior, written as plain functions. `#[ash_domain::change]` turns
+//     `mark_done` into a type implementing `Change`, which `change = mark_done`
+//     above names; `#[ash_domain::computer]` does the same for the computed
+//     field.
 #[ash_domain::change]
 async fn mark_done(cs: &mut Changeset) -> Result<()> {
     cs.set_attribute("done", true);  // the caller need not pass it
     Ok(())
 }
-// (Todo also exposes a derived `age_days` computed field, resolved per row.)
 
-// 2. Authorization: an owner may only act on their own todos. Under default-deny,
-//    `OwnerOnly` must *affirmatively* admit — Decision::Allow when
-//    actor.id == todo.owner_id, Decision::Forbid otherwise. A resource with no
+#[ash_domain::computer]
+async fn age_days(row: &Record) -> Result<Value> {
+    let created = row.get("created_at").and_then(Value::as_int).unwrap_or(0);
+    Ok(Value::Int((now_millis() - created) / 86_400_000))
+}
+
+// 2. Authorization: an owner may only change their own todos. Under
+//    default-deny the policy must *affirmatively* admit; a resource with no
 //    admitting policy stays forbidden.
+#[ash_domain::policy]
+fn owner_only(req: &PolicyRequest) -> Decision {
+    if req.check != PolicyCheck::Operation {
+        return Decision::NotApplicable;
+    }
+    let actor = req.actor.and_then(|a| a.get("id"));
+    let owner = req.original().and_then(|row| row.get("owner_id"));
+    match (req.kind, actor, owner) {
+        (ActionKind::Read | ActionKind::Create, _, _) => Decision::Allow,
+        (_, Some(a), Some(o)) if a == o => Decision::Allow,
+        _ => Decision::Forbid("not the owner".into()),
+    }
+}
 let policies = PolicySet::new()
-    .with(ScopedPolicy::resource("todo", "owner-only", Arc::new(OwnerOnly)));
+    .with(ScopedPolicy::resource("todo", "owner-only", Arc::new(owner_only)));
 
 // 3. Build the domain once.
 let app = Domain::builder().register::<Todo>().policies(policies).build();
@@ -665,7 +691,7 @@ let todo: Todo = app
 //     redacted rows).
 let open = app
     .read::<Todo>(&ctx)
-    .filter(Filter::eq("done", false))
+    .filter(filter!(Todo: !done))   // field names and types checked at compile time
     .limit(10)
     .computed("age_days")
     .await?;
@@ -673,7 +699,7 @@ let open = app
 // 5d. The custom action, by name. Fires the todo.complete DomainEvent
 //     post-commit.
 let done: Todo = app
-    .run::<Todo>(&mut ctx, "complete", ActionInput::update(todo.id, Record::new()))
+    .run::<Todo>(&mut ctx, "complete", ActionInput::update(todo.id, record! {}))
     .await?
     .into_data()?;
 
@@ -685,6 +711,5 @@ let stats = app.query(&ctx, StatsByOwner).await?;
 
 > One execution surface underneath: the typed verbs are wrappers over the same
 > `run` the by-name caller uses, so both reach the identical authorized
-> pipeline. The
-> `Domain` is `Send + Sync + Clone`, so `app` can be cloned across a thread pool:
-> one domain, a fresh `Context` per request.
+> pipeline. The `Domain` is `Send + Sync + Clone`, so `app` can be cloned across
+> a thread pool: one domain, a fresh `Context` per request.
