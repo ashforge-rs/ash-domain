@@ -22,17 +22,45 @@ use crate::error::Result;
 use crate::query::Query;
 use crate::value::{FromRecord, IntoRecord, Record, Value};
 
-/// The kind of an action.
+/// The kind of an action — which operation it performs.
+///
+/// An action's kind is fixed when it is declared: a `Create` action only ever
+/// inserts, an `Update` only ever modifies an existing row, a `Destroy` only
+/// ever removes one. Input of the wrong shape for the kind is rejected with
+/// [`Error::Invalid`](crate::Error::Invalid), so a policy that admits an action
+/// admits exactly that one operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionKind {
     /// Read records matching a query.
     Read,
-    /// Write to storage: insert, update, or delete a record. Which storage
-    /// operation runs is decided by the [`Domain`](crate::Domain) method the
-    /// caller invokes, not by the action itself.
-    Write,
+    /// Insert a new record (or a batch of them).
+    Create,
+    /// Modify an existing record, identified by its primary key.
+    Update,
+    /// Remove an existing record, identified by its primary key.
+    Destroy,
     /// A custom, named operation not tied to storage.
     Generic,
+}
+
+impl ActionKind {
+    /// `true` for the storage writes: [`Create`](ActionKind::Create),
+    /// [`Update`](ActionKind::Update) and [`Destroy`](ActionKind::Destroy).
+    pub fn is_write(self) -> bool {
+        matches!(self, Self::Create | Self::Update | Self::Destroy)
+    }
+
+    /// The lower-case name of the kind: `"read"`, `"create"`, `"update"`,
+    /// `"destroy"` or `"generic"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Create => "create",
+            Self::Update => "update",
+            Self::Destroy => "destroy",
+            Self::Generic => "generic",
+        }
+    }
 }
 
 /// A declared action on a resource.
@@ -72,10 +100,17 @@ impl ActionDef {
     pub fn read(name: impl Into<String>) -> Self {
         Self::new(name, ActionKind::Read)
     }
-    /// A `write` action. Whether it inserts, updates, or deletes is decided by
-    /// the [`Domain`](crate::Domain) method the caller invokes against it.
-    pub fn write(name: impl Into<String>) -> Self {
-        Self::new(name, ActionKind::Write)
+    /// A `create` action: inserts new records.
+    pub fn create(name: impl Into<String>) -> Self {
+        Self::new(name, ActionKind::Create)
+    }
+    /// An `update` action: modifies an existing record by primary key.
+    pub fn update(name: impl Into<String>) -> Self {
+        Self::new(name, ActionKind::Update)
+    }
+    /// A `destroy` action: removes an existing record by primary key.
+    pub fn destroy(name: impl Into<String>) -> Self {
+        Self::new(name, ActionKind::Destroy)
     }
     /// A `generic` action with a handler.
     pub fn generic(name: impl Into<String>, handler: Arc<dyn GenericHandler>) -> Self {
@@ -122,7 +157,7 @@ impl ActionDef {
     /// use ash_domain::action::ActionDef;
     /// use ash_domain::Value;
     ///
-    /// let create = ActionDef::write("create").change_lambda(|mut cs| async move {
+    /// let create = ActionDef::create("create").change_lambda(|mut cs| async move {
     ///     if let Some(title) = cs.attribute("title").and_then(Value::as_str) {
     ///         cs.set_attribute("slug", title.to_lowercase().replace(' ', "-"));
     ///     }
@@ -150,7 +185,7 @@ impl ActionDef {
     /// use ash_domain::action::ActionDef;
     /// use ash_domain::{Error, Value};
     ///
-    /// let create = ActionDef::write("create").validate_lambda(|cs| async move {
+    /// let create = ActionDef::create("create").validate_lambda(|cs| async move {
     ///     match cs.attribute("title").and_then(Value::as_str) {
     ///         Some(t) if !t.trim().is_empty() => Ok(()),
     ///         _ => Err(Error::invalid_field("title", "title must not be blank")),
@@ -215,7 +250,7 @@ impl ActionDef {
     ///     async fn change(&self, cs: &mut Changeset) -> Result<()> { let _ = cs; Ok(()) }
     /// }
     ///
-    /// let create = ActionDef::write("create").change(Arc::new(Slugify));
+    /// let create = ActionDef::create("create").change(Arc::new(Slugify));
     /// # let _ = create;
     /// ```
     #[must_use]
@@ -329,18 +364,17 @@ pub enum ActionResult {
 /// unified entry point for running any action by name.
 ///
 /// A single call site can drive a create, read, update, destroy, or generic
-/// action; the *shape* of the input, together with the action's declared
-/// [`ActionKind`], selects which one runs. There is no separate `create` vs
-/// `update` action kind ([`Write`](ActionKind::Write) covers both), so the
-/// presence of an `id` is what distinguishes them:
+/// action. The action's declared [`ActionKind`] decides which operation runs;
+/// the input must have the matching shape, or the call is rejected with
+/// [`Error::Invalid`](crate::Error::Invalid):
 ///
-/// | Action        | `ActionInput`                              |
-/// |---------------|--------------------------------------------|
-/// | create        | [`Params`](ActionInput::Params) with `id: None`     |
-/// | update        | [`Params`](ActionInput::Params) with `id: Some(_)`  |
-/// | destroy       | [`Empty`](ActionInput::Empty) with `id: Some(_)`    |
-/// | read          | [`Query`](ActionInput::Query)                       |
-/// | generic       | [`Params`](ActionInput::Params)/[`Empty`](ActionInput::Empty), `id: None` |
+/// | Action kind | `ActionInput`                                               |
+/// |-------------|-------------------------------------------------------------|
+/// | `Create`    | [`create`](ActionInput::create) or [`create_many`](ActionInput::create_many) |
+/// | `Update`    | [`update`](ActionInput::update) (params + id)               |
+/// | `Destroy`   | [`destroy`](ActionInput::destroy) (id)                      |
+/// | `Read`      | [`read`](ActionInput::read) (query)                         |
+/// | `Generic`   | [`generic`](ActionInput::generic) (params)                  |
 ///
 /// Use the constructors ([`create`](ActionInput::create),
 /// [`update`](ActionInput::update), [`read`](ActionInput::read),
@@ -348,9 +382,9 @@ pub enum ActionResult {
 /// than the variants directly — they name the intent and fill `id` correctly.
 #[derive(Clone, Debug)]
 pub enum ActionInput {
-    /// Parameters for a write (create/update) or a generic action, with an
-    /// optional target `id`. `Some(id)` on a [`Write`](ActionKind::Write) action
-    /// updates that record; `None` creates one.
+    /// Parameters for a create, update or generic action, with an optional
+    /// target `id`: `Some(id)` for an [`Update`](ActionKind::Update), `None`
+    /// for a [`Create`](ActionKind::Create) or [`Generic`](ActionKind::Generic).
     Params {
         /// The record identifying the target of an update, if any.
         id: Option<Value>,
@@ -370,8 +404,8 @@ pub enum ActionInput {
     /// A read [`Query`]. Boxed because a `Query` is much
     /// larger than the other variants; the box keeps `ActionInput` small.
     Query(Box<Query>),
-    /// No parameters, with an optional target `id`. `Some(id)` on a
-    /// [`Write`](ActionKind::Write) action destroys that record; `None` runs a
+    /// No parameters, with an optional target `id`. `Some(id)` for a
+    /// [`Destroy`](ActionKind::Destroy); `None` runs a
     /// param-less generic action.
     Empty {
         /// The record to destroy, if this drives a destroy.

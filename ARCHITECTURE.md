@@ -455,10 +455,12 @@ Notes on the paths:
 
 - **One entry point, dispatched by kind.** Every action runs through
   `domain.handle_action::<R>(&mut ctx, name, input)`. The action is resolved by
-  name, and the pair (its declared `ActionKind`, the shape of the
-  [`ActionInput`]) selects the path: `Write` + params-without-id → create, `Write`
-  + params-with-id → update, `Write` + id-only → destroy, `Read` + query → read,
-  `Generic` + params → the handler. The result is an `ActionOutcome` carrying raw
+  name, and its declared `ActionKind` selects the path: `Create`, `Update`,
+  `Destroy`, `Read`, or `Generic` (the handler). The [`ActionInput`] must have the
+  shape that kind expects — params for a create, id + params for an update, an
+  id for a destroy, a query for a read — or the call is rejected as `Invalid`
+  before anything runs, so an action can never perform an operation other than
+  the one it declares. The result is an `ActionOutcome` carrying raw
   `Record`s (`Record` / `Records` / `Value` / `Unit`); project it into the
   resource's typed `Data` with `.into_data()` / `.into_data_vec()`. The
   `#[derive(Resource)]` typed methods (`Todo::create`, `complete`, …) are thin,

@@ -114,7 +114,7 @@ impl Domain {
     /// #         vec![Attribute::scalar::<String>("id"), Attribute::scalar::<String>("message")]
     /// #     }
     /// #     fn actions() -> Vec<ActionDef> {
-    /// #         vec![ActionDef::write("create"), ActionDef::read("read")]
+    /// #         vec![ActionDef::create("create"), ActionDef::read("read")]
     /// #     }
     /// # }
     /// # async fn run() -> ash_domain::Result<()> {
@@ -854,7 +854,7 @@ mod tests {
             ]
         }
         fn actions() -> Vec<ActionDef> {
-            vec![ActionDef::write("create"), ActionDef::read("read")]
+            vec![ActionDef::create("create"), ActionDef::read("read")]
         }
         fn relationships() -> Vec<Relationship> {
             vec![Relationship {
@@ -883,7 +883,7 @@ mod tests {
             ]
         }
         fn actions() -> Vec<ActionDef> {
-            vec![ActionDef::write("create"), ActionDef::read("read")]
+            vec![ActionDef::create("create"), ActionDef::read("read")]
         }
     }
 
@@ -897,7 +897,7 @@ mod tests {
             vec![Attribute::scalar::<String>("id")]
         }
         fn actions() -> Vec<ActionDef> {
-            vec![ActionDef::write("create"), ActionDef::read("list")]
+            vec![ActionDef::create("create"), ActionDef::read("list")]
         }
     }
 

@@ -52,7 +52,6 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 
-use crate::action::ActionKind;
 use crate::aggregate::{Aggregate, AggregateKind};
 use crate::attribute::{AttrType, Attribute};
 use crate::domain::Domain;
@@ -110,7 +109,7 @@ impl Domain {
                         .iter()
                         .map(|def| ActionSchema {
                             name: def.name.clone(),
-                            kind: kind_name(def.kind),
+                            kind: def.kind.as_str(),
                         })
                         .collect(),
                     tenant: resource.tenant().as_ref().map(TenantSchema::of),
@@ -578,16 +577,8 @@ impl AggregateSchema {
 pub struct ActionSchema {
     /// The action name — what `handle_action` is called with.
     pub name: String,
-    /// `"read"` / `"write"` / `"generic"`.
+    /// `"read"` / `"create"` / `"update"` / `"destroy"` / `"generic"`.
     pub kind: &'static str,
-}
-
-fn kind_name(kind: ActionKind) -> &'static str {
-    match kind {
-        ActionKind::Read => "read",
-        ActionKind::Write => "write",
-        ActionKind::Generic => "generic",
-    }
 }
 
 #[cfg(test)]
@@ -622,7 +613,7 @@ mod tests {
             ]
         }
         fn actions() -> Vec<ActionDef> {
-            vec![ActionDef::write("create"), ActionDef::read("read")]
+            vec![ActionDef::create("create"), ActionDef::read("read")]
         }
         fn relationships() -> Vec<Relationship> {
             vec![Relationship {
@@ -715,7 +706,7 @@ mod tests {
         assert_eq!(author.relationships[0].destination, "post");
         assert_eq!(author.aggregates[0].kind, "count");
         let kinds: Vec<&str> = author.actions.iter().map(|a| a.kind).collect();
-        assert_eq!(kinds, vec!["write", "read"]);
+        assert_eq!(kinds, vec!["create", "read"]);
     }
 
     #[test]

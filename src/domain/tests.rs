@@ -185,10 +185,10 @@ impl Resource for Note {
     }
     fn actions() -> Vec<ActionDef> {
         vec![
-            ActionDef::write("create"),
+            ActionDef::create("create"),
             ActionDef::read("read"),
-            ActionDef::write("update"),
-            ActionDef::write("destroy"),
+            ActionDef::update("update"),
+            ActionDef::destroy("destroy"),
         ]
     }
     fn tenant() -> Option<TenantStrategy> {
@@ -432,7 +432,7 @@ impl Resource for Author {
         ]
     }
     fn actions() -> Vec<ActionDef> {
-        vec![ActionDef::write("create"), ActionDef::read("read")]
+        vec![ActionDef::create("create"), ActionDef::read("read")]
     }
     fn relationships() -> Vec<Relationship> {
         vec![Relationship {
@@ -474,7 +474,7 @@ impl Resource for Post {
         ]
     }
     fn actions() -> Vec<ActionDef> {
-        vec![ActionDef::write("create"), ActionDef::read("read")]
+        vec![ActionDef::create("create"), ActionDef::read("read")]
     }
     fn relationships() -> Vec<Relationship> {
         vec![
@@ -515,7 +515,7 @@ impl Resource for Tag {
         ]
     }
     fn actions() -> Vec<ActionDef> {
-        vec![ActionDef::write("create"), ActionDef::read("read")]
+        vec![ActionDef::create("create"), ActionDef::read("read")]
     }
 }
 
@@ -531,7 +531,7 @@ impl Resource for PostTag {
         ]
     }
     fn actions() -> Vec<ActionDef> {
-        vec![ActionDef::write("create"), ActionDef::read("read")]
+        vec![ActionDef::create("create"), ActionDef::read("read")]
     }
 }
 
@@ -847,7 +847,7 @@ impl Resource for Doc {
     fn actions() -> Vec<ActionDef> {
         vec![
             // change_lambda: derive slug from title on create.
-            ActionDef::write("create").change_lambda(|mut cs| async move {
+            ActionDef::create("create").change_lambda(|mut cs| async move {
                 if let Some(t) = cs.attribute("title").and_then(Value::as_str) {
                     cs.set_attribute("slug", t.to_lowercase().replace(' ', "-"));
                 }
@@ -1033,7 +1033,7 @@ impl Resource for Widget {
     fn actions() -> Vec<ActionDef> {
         vec![
             // Both pipeline steps attached as trait objects via the builders.
-            ActionDef::write("create")
+            ActionDef::create("create")
                 .change(Arc::new(StampTag("stamped")))
                 .validate(Arc::new(NonBlankName)),
             ActionDef::read("read"),
@@ -1211,9 +1211,9 @@ impl Resource for Person {
         ]
     }
     fn actions() -> Vec<ActionDef> {
-        let mut create = ActionDef::write("create");
+        let mut create = ActionDef::create("create");
         create.validations.push(Arc::new(PersonValid));
-        let mut update = ActionDef::write("update");
+        let mut update = ActionDef::update("update");
         update.validations.push(Arc::new(PersonValid));
         vec![create, update]
     }
@@ -1398,7 +1398,7 @@ impl Resource for Customer {
         ]
     }
     fn actions() -> Vec<ActionDef> {
-        let mut create = ActionDef::write("create");
+        let mut create = ActionDef::create("create");
         create.validations.push(Arc::new(CustomerValid));
         vec![create, ActionDef::read("read")]
     }
@@ -1860,7 +1860,7 @@ async fn domain_event_projects_to_notification() {
     let event = DomainEvent::new(
         "note",
         "create",
-        ActionKind::Write,
+        ActionKind::Create,
         Record::from_iter([("id", "1")]),
         123,
     );
@@ -3197,7 +3197,7 @@ impl Resource for Member {
         ]
     }
     fn actions() -> Vec<ActionDef> {
-        vec![ActionDef::write("create"), ActionDef::read("read")]
+        vec![ActionDef::create("create"), ActionDef::read("read")]
     }
 }
 
@@ -3574,7 +3574,7 @@ impl Resource for Memo {
         ]
     }
     fn actions() -> Vec<ActionDef> {
-        vec![ActionDef::write("create"), ActionDef::read("read")]
+        vec![ActionDef::create("create"), ActionDef::read("read")]
     }
 }
 
@@ -4875,8 +4875,8 @@ impl Resource for Acct {
     }
     fn actions() -> Vec<ActionDef> {
         vec![
-            ActionDef::write("create"),
-            ActionDef::write("update"),
+            ActionDef::create("create"),
+            ActionDef::update("update"),
             ActionDef::read("read"),
         ]
     }
@@ -5034,7 +5034,7 @@ async fn an_unversioned_resource_updates_unconditionally() {
             ]
         }
         fn actions() -> Vec<ActionDef> {
-            vec![ActionDef::write("update"), ActionDef::read("read")]
+            vec![ActionDef::update("update"), ActionDef::read("read")]
         }
     }
 
@@ -5533,5 +5533,154 @@ fn a_set_of_only_non_redacting_policies_skips_the_pass() {
                 Arc::new(Deny("no".into()))
             ))
             .has_attribute_policies()
+    );
+}
+
+// ── an action performs only its declared operation ───────────────────────
+
+/// A resource with one action of each write kind.
+struct Gated;
+impl Resource for Gated {
+    const NAME: &'static str = "gated";
+    type Data = Record;
+    fn attributes() -> Vec<Attribute> {
+        vec![
+            Attribute::scalar::<String>("id"),
+            Attribute::scalar::<String>("title"),
+        ]
+    }
+    fn actions() -> Vec<ActionDef> {
+        vec![
+            ActionDef::create("create"),
+            ActionDef::update("update"),
+            ActionDef::destroy("destroy"),
+        ]
+    }
+}
+
+fn create_only_domain() -> Domain {
+    let policies = crate::PolicySet::new().with(crate::ScopedPolicy::action(
+        "gated",
+        "create",
+        "may-create",
+        Arc::new(crate::Admit),
+    ));
+    Domain::builder()
+        .register::<Gated>()
+        .policies(policies)
+        .build()
+}
+
+/// Regression: write actions used to be op-agnostic, so destroy- or
+/// update-shaped input sent to the admitted `create` action ran a destroy or
+/// update under `create`'s authorization.
+#[tokio::test]
+async fn a_create_action_refuses_update_and_destroy_input() {
+    let d = create_only_domain();
+    let layer = Arc::new(InMemoryDataLayer::new());
+    let mut ctx = Context::new(layer.clone());
+
+    let made = d
+        .handle_action::<Gated>(
+            &mut ctx,
+            "create",
+            ActionInput::create_record(Record::from_iter([("title", "keep")])),
+        )
+        .await
+        .unwrap()
+        .into_record()
+        .unwrap();
+    let id = made.get("id").cloned().unwrap();
+
+    let destroy = d
+        .handle_action::<Gated>(&mut ctx, "create", ActionInput::destroy(id.clone()))
+        .await;
+    assert!(matches!(destroy, Err(Error::Invalid { .. })), "{destroy:?}");
+
+    let update = d
+        .handle_action::<Gated>(
+            &mut ctx,
+            "create",
+            ActionInput::update_record(id.clone(), Record::from_iter([("title", "changed")])),
+        )
+        .await;
+    assert!(matches!(update, Err(Error::Invalid { .. })), "{update:?}");
+
+    let row = layer.get("gated", "id", &id).await.unwrap().unwrap();
+    assert_eq!(row.get("title"), Some(&Value::from("keep")));
+}
+
+#[tokio::test]
+async fn update_and_destroy_actions_refuse_other_shapes() {
+    let d = Domain::builder().register::<Gated>().permissive().build();
+    let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
+
+    let create_on_update = d
+        .handle_action::<Gated>(
+            &mut ctx,
+            "update",
+            ActionInput::create_record(Record::from_iter([("title", "x")])),
+        )
+        .await;
+    assert!(matches!(create_on_update, Err(Error::Invalid { .. })));
+
+    let update_on_destroy = d
+        .handle_action::<Gated>(
+            &mut ctx,
+            "destroy",
+            ActionInput::update_record("1", Record::from_iter([("title", "x")])),
+        )
+        .await;
+    assert!(matches!(update_on_destroy, Err(Error::Invalid { .. })));
+}
+
+#[tokio::test]
+async fn changesets_carry_the_declared_operation() {
+    use std::sync::Mutex;
+    let seen: Arc<Mutex<Vec<ActionKind>>> = Arc::default();
+
+    struct KindProbe(Arc<Mutex<Vec<ActionKind>>>);
+    #[async_trait::async_trait]
+    impl Extension for KindProbe {
+        fn name(&self) -> &str {
+            "record-kind"
+        }
+        async fn before_action(&self, cs: &mut Changeset) -> crate::Result<()> {
+            self.0.lock().unwrap().push(cs.kind);
+            Ok(())
+        }
+    }
+
+    let d = Domain::builder()
+        .register::<Gated>()
+        .permissive()
+        .extension(Arc::new(KindProbe(seen.clone())))
+        .build();
+    let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
+    let made = d
+        .handle_action::<Gated>(
+            &mut ctx,
+            "create",
+            ActionInput::create_record(Record::from_iter([("title", "a")])),
+        )
+        .await
+        .unwrap()
+        .into_record()
+        .unwrap();
+    let id = made.get("id").cloned().unwrap();
+    d.handle_action::<Gated>(
+        &mut ctx,
+        "update",
+        ActionInput::update_record(id.clone(), Record::from_iter([("title", "b")])),
+    )
+    .await
+    .unwrap();
+    d.handle_action::<Gated>(&mut ctx, "destroy", ActionInput::destroy(id))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![ActionKind::Create, ActionKind::Update, ActionKind::Destroy]
     );
 }

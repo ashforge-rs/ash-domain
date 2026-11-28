@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+- `ActionKind::Write` is replaced by `Create`, `Update` and `Destroy`, and
+  `ActionDef::write` by `ActionDef::create` / `update` / `destroy`. An action now
+  performs only the operation it declares: input of the wrong shape (for example
+  `ActionInput::destroy` sent to a create action) is rejected with
+  `Error::Invalid`. `Changeset::kind` and `DomainEvent::kind` report the precise
+  operation. The schema export's action `kind` is now `"create"` / `"update"` /
+  `"destroy"` instead of `"write"`.
+
+  **Migration:** replace `ActionDef::write("create")` with
+  `ActionDef::create("create")`, and likewise for update and destroy actions.
+  Code matching `ActionKind::Write` can use `kind.is_write()`.
+
+### Security
+
+- Fixed an authorization bypass: because write actions did not declare their
+  operation, a policy admitting only a create action also let a caller update or
+  destroy any row by sending update- or destroy-shaped input to that action.
+
 ## [0.1.1] — 2026-11-14
 
 ### Changed

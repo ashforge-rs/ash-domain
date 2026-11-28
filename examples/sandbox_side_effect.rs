@@ -62,8 +62,8 @@ impl Resource for Order {
 
     fn actions() -> Vec<ActionDef> {
         vec![
-            ActionDef::write("create"),
-            ActionDef::write("complete").change_lambda(|mut cs| async move {
+            ActionDef::create("create"),
+            ActionDef::update("complete").change_lambda(|mut cs| async move {
                 cs.set_attribute("status", "complete");
                 Ok(cs)
             }),

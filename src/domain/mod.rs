@@ -254,7 +254,7 @@ impl Domain {
     /// #     const NAME: &'static str = "todo";
     /// #     type Data = Record;
     /// #     fn attributes() -> Vec<Attribute> { vec![Attribute::scalar::<String>("id")] }
-    /// #     fn actions() -> Vec<ActionDef> { vec![ActionDef::write("create")] }
+    /// #     fn actions() -> Vec<ActionDef> { vec![ActionDef::create("create")] }
     /// # }
     /// let domain = Domain::builder()
     ///     .register::<Todo>()
@@ -459,7 +459,7 @@ impl Domain {
     /// #         vec![Attribute::scalar::<String>("id"), Attribute::scalar::<String>("message")]
     /// #     }
     /// #     fn actions() -> Vec<ActionDef> {
-    /// #         vec![ActionDef::write("create"), ActionDef::read("read")]
+    /// #         vec![ActionDef::create("create"), ActionDef::read("read")]
     /// #     }
     /// # }
     /// # async fn run() -> ash_domain::Result<()> {
@@ -479,18 +479,17 @@ impl Domain {
     /// Run an action of `R` by name — the **single entry point** for every
     /// action kind.
     ///
-    /// The action's declared [`ActionKind`], together with the *shape* of
-    /// `input`, selects the operation. [`Write`](ActionKind::Write) covers both
-    /// create and update, so the presence of an id in the input distinguishes
-    /// them:
+    /// The action's declared [`ActionKind`] selects the operation, and `input`
+    /// must have the matching shape — input of any other shape is rejected with
+    /// [`Error::Invalid`] before anything runs:
     ///
-    /// | Input                                        | Action  |
-    /// |----------------------------------------------|---------|
-    /// | [`ActionInput::create`] (params, no id)      | create  |
-    /// | [`ActionInput::update`] (params + id)        | update  |
-    /// | [`ActionInput::destroy`] (id)                | destroy |
-    /// | [`ActionInput::read`] (query)                | read    |
-    /// | [`ActionInput::generic`] (params)            | generic |
+    /// | Action kind | Input                                       |
+    /// |-------------|---------------------------------------------|
+    /// | `Create`    | [`ActionInput::create`] / [`ActionInput::create_many`] |
+    /// | `Update`    | [`ActionInput::update`] (params + id)       |
+    /// | `Destroy`   | [`ActionInput::destroy`] (id)               |
+    /// | `Read`      | [`ActionInput::read`] (query)               |
+    /// | `Generic`   | [`ActionInput::generic`] (params)           |
     ///
     /// The result is an [`ActionOutcome`] carrying raw [`Record`]s (a write yields
     /// one, a read many, a generic a [`Value`](crate::Value), a destroy nothing). Project it into
@@ -573,18 +572,22 @@ impl Domain {
     ) -> Result<ActionOutcome> {
         match (def.kind, input) {
             // ── create ──────────────────────────────────────────────────────
-            (ActionKind::Write, ActionInput::Params { id: None, params }) => {
+            (ActionKind::Create, ActionInput::Params { id: None, params }) => {
                 let record = self.exec_create::<R>(ctx, &def, params).await?;
                 Ok(ActionOutcome::Record(record))
             }
             // ── batch create ────────────────────────────────────────────────
-            (ActionKind::Write, ActionInput::Batch { rows }) => {
+            (ActionKind::Create, ActionInput::Batch { rows }) => {
                 let records = self.exec_create_many::<R>(ctx, &def, rows).await?;
                 Ok(ActionOutcome::Records(records))
             }
+            (ActionKind::Create, _) => Err(Error::invalid(format!(
+                "create action `{action}` takes params with no id; use ActionInput::create \
+                 or ActionInput::create_many"
+            ))),
             // ── update ──────────────────────────────────────────────────────
             (
-                ActionKind::Write,
+                ActionKind::Update,
                 ActionInput::Params {
                     id: Some(id),
                     params,
@@ -593,16 +596,16 @@ impl Domain {
                 let record = self.exec_update::<R>(ctx, &def, id, params).await?;
                 Ok(ActionOutcome::Record(record))
             }
+            (ActionKind::Update, _) => Err(Error::invalid(format!(
+                "update action `{action}` takes an id and params; use ActionInput::update"
+            ))),
             // ── destroy ─────────────────────────────────────────────────────
-            (ActionKind::Write, ActionInput::Empty { id: Some(id) }) => {
+            (ActionKind::Destroy, ActionInput::Empty { id: Some(id) }) => {
                 self.exec_destroy::<R>(ctx, &def, id).await?;
                 Ok(ActionOutcome::Unit)
             }
-            (ActionKind::Write, ActionInput::Empty { id: None }) => Err(Error::invalid(format!(
-                "write action `{action}` needs an id to update/destroy, or params to create"
-            ))),
-            (ActionKind::Write, ActionInput::Query(_)) => Err(Error::invalid(format!(
-                "write action `{action}` cannot take a read query as input"
+            (ActionKind::Destroy, _) => Err(Error::invalid(format!(
+                "destroy action `{action}` takes only an id; use ActionInput::destroy"
             ))),
             // ── read ────────────────────────────────────────────────────────
             (ActionKind::Read, ActionInput::Query(query)) => {

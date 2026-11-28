@@ -76,7 +76,7 @@ impl Resource for Todo {
         // A write to make one, a read to get them. No custom logic — the
         // defaults (stamp an id on create, hand the param bag to the layer on
         // read) are all this app needs.
-        vec![ActionDef::write("create"), ActionDef::read("read")]
+        vec![ActionDef::create("create"), ActionDef::read("read")]
     }
 }
 

@@ -105,7 +105,7 @@ impl Extension for LockExtension {
         // `acquire`. An insert mints a fresh, uncontended primary key, so it
         // carries no value for the key attribute yet and falls out at the
         // key-presence check below.
-        if !matches!(cs.kind, ActionKind::Write | ActionKind::Generic) {
+        if !(cs.kind.is_write() || cs.kind == ActionKind::Generic) {
             return Ok(ActionHold::none());
         }
         if !self.locks(&cs.resource) {

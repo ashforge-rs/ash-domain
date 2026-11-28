@@ -559,10 +559,10 @@ impl ActionSet {
     fn action_defs(self) -> Vec<proc_macro2::TokenStream> {
         match self {
             ActionSet::Crud => vec![
-                quote!(::ash_domain::action::ActionDef::write("create")),
+                quote!(::ash_domain::action::ActionDef::create("create")),
                 quote!(::ash_domain::action::ActionDef::read("read")),
-                quote!(::ash_domain::action::ActionDef::write("update")),
-                quote!(::ash_domain::action::ActionDef::write("destroy")),
+                quote!(::ash_domain::action::ActionDef::update("update")),
+                quote!(::ash_domain::action::ActionDef::destroy("destroy")),
             ],
             ActionSet::ReadOnly => vec![quote!(::ash_domain::action::ActionDef::read("read"))],
         }
@@ -1536,7 +1536,9 @@ fn parse_custom_actions(
         // Every write kind declares a `write` ActionDef; read declares `read`.
         let def = match kind {
             CustomKind::Read => quote!(::ash_domain::action::ActionDef::read(#name)),
-            _ => quote!(::ash_domain::action::ActionDef::write(#name)),
+            CustomKind::Create => quote!(::ash_domain::action::ActionDef::create(#name)),
+            CustomKind::Update => quote!(::ash_domain::action::ActionDef::update(#name)),
+            CustomKind::Destroy => quote!(::ash_domain::action::ActionDef::destroy(#name)),
         };
         defs.push(def);
 

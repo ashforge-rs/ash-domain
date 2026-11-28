@@ -336,7 +336,7 @@ pub trait Resource: Send + Sync + 'static {
     ///             Attribute::scalar::<i64>("version"),
     ///         ]
     ///     }
-    ///     fn actions() -> Vec<ActionDef> { vec![ActionDef::write("update")] }
+    ///     fn actions() -> Vec<ActionDef> { vec![ActionDef::update("update")] }
     ///     fn version_attribute() -> Option<String> { Some("version".into()) }
     /// }
     /// assert_eq!(Account::version_attribute().as_deref(), Some("version"));

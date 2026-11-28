@@ -69,7 +69,7 @@ impl Resource for Order {
     }
 
     fn actions() -> Vec<ActionDef> {
-        vec![ActionDef::write("create")]
+        vec![ActionDef::create("create")]
     }
 }
 
@@ -95,7 +95,7 @@ impl Resource for Outbox {
     }
 
     fn actions() -> Vec<ActionDef> {
-        vec![ActionDef::write("create")]
+        vec![ActionDef::create("create")]
     }
 }
 

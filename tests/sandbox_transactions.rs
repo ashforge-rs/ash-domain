@@ -28,7 +28,7 @@ impl Resource for Note {
     }
 
     fn actions() -> Vec<ActionDef> {
-        vec![ActionDef::write("create")]
+        vec![ActionDef::create("create")]
     }
 }
 
@@ -242,7 +242,7 @@ impl Resource for Acct {
     }
 
     fn actions() -> Vec<ActionDef> {
-        vec![ActionDef::write("create"), ActionDef::write("update")]
+        vec![ActionDef::create("create"), ActionDef::update("update")]
     }
 
     fn version_attribute() -> Option<String> {

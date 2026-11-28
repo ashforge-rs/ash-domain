@@ -31,7 +31,7 @@ impl Resource for Note {
     }
 
     fn actions() -> Vec<ActionDef> {
-        vec![ActionDef::write("create")]
+        vec![ActionDef::create("create")]
     }
 }
 

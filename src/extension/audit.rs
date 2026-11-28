@@ -265,7 +265,7 @@ mod tests {
         let mut cs = Changeset::new(
             "account",
             "close",
-            ActionKind::Write,
+            ActionKind::Update,
             Record::from_iter([("id", "1")]),
         );
         cs.actor = Some(actor("alice@example.com"));
@@ -291,7 +291,7 @@ mod tests {
         let ext = AuditExtension::new(backend.clone()).for_resource("account");
 
         let mut result = ActionResult::None;
-        let cs = Changeset::new("note", "create", ActionKind::Write, Record::new());
+        let cs = Changeset::new("note", "create", ActionKind::Create, Record::new());
         ext.after_action(&cs, &mut result).await.unwrap();
 
         assert!(backend.events.lock().unwrap().is_empty());

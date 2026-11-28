@@ -146,7 +146,7 @@ impl Domain {
         let tenant_strategy = R::tenant();
         let tenant = self.resolve_tenant(tenant_strategy.as_ref(), R::NAME, ctx.tenant())?;
 
-        let mut cs = Changeset::new(R::NAME, &def.name, ActionKind::Write, params);
+        let mut cs = Changeset::new(R::NAME, &def.name, ActionKind::Create, params);
         cs.actor = ctx.actor().cloned();
         cs.tenant = tenant.clone();
         self.stage_input(&attrs, &mut cs);
@@ -231,7 +231,7 @@ impl Domain {
             &id,
         )?;
 
-        let mut cs = Changeset::new(R::NAME, &def.name, ActionKind::Write, params);
+        let mut cs = Changeset::new(R::NAME, &def.name, ActionKind::Update, params);
         cs.actor = ctx.actor().cloned();
         cs.tenant = tenant.clone();
         cs.original = Some(original);
@@ -416,7 +416,7 @@ impl Domain {
             &id,
         )?;
 
-        let mut cs = Changeset::new(R::NAME, &def.name, ActionKind::Write, Record::new());
+        let mut cs = Changeset::new(R::NAME, &def.name, ActionKind::Destroy, Record::new());
         cs.actor = ctx.actor().cloned();
         cs.tenant = tenant.clone();
         cs.original = Some(original);

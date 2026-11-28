@@ -14,7 +14,7 @@ use crate::query::Query;
 use crate::resource::Resource;
 use crate::value::{Record, Value};
 
-use super::{Domain, find_action};
+use super::{Domain, find_action, find_action_any};
 
 impl Domain {
     /// The domain's policy set (introspection). Use [`policy_tree`](Domain::policy_tree)
@@ -53,7 +53,13 @@ impl Domain {
     ) -> Result<Explanation> {
         self.ensure_registered(R::NAME)?;
         let actions = R::actions();
-        let def = find_action(&actions, R::NAME, action, ActionKind::Write)?;
+        let def = find_action_any(&actions, R::NAME, action)?;
+        if !def.kind.is_write() {
+            return Err(Error::UnknownAction {
+                resource: R::NAME.to_string(),
+                action: action.to_string(),
+            });
+        }
         let attrs = R::attributes();
 
         let tenant_strategy = R::tenant();
@@ -61,7 +67,7 @@ impl Domain {
 
         // Build the authorization input exactly as the write path does, minus the
         // consumer `Change` hooks (which may have side effects) — pure staging only.
-        let mut cs = Changeset::new(R::NAME, &def.name, ActionKind::Write, params);
+        let mut cs = Changeset::new(R::NAME, &def.name, def.kind, params);
         cs.actor = ctx.actor().cloned();
         cs.tenant = tenant.clone();
         self.stage_input(&attrs, &mut cs);

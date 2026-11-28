@@ -1586,7 +1586,7 @@ mod tests {
     }
 
     fn changeset() -> Changeset {
-        Changeset::new("note", "create", ActionKind::Write, Record::new())
+        Changeset::new("note", "create", ActionKind::Create, Record::new())
     }
 
     fn is_allow(d: &Decision) -> bool {

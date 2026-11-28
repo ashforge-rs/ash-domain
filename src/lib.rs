@@ -102,7 +102,7 @@
 //!         ]
 //!     }
 //!     fn actions() -> Vec<ActionDef> {
-//!         vec![ActionDef::write("create"), ActionDef::read("read")]
+//!         vec![ActionDef::create("create"), ActionDef::read("read")]
 //!     }
 //! }
 //!
