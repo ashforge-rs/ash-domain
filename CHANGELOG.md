@@ -44,6 +44,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Each resource's actions are built once, when the domain is built, instead of
   on every call.
 
+### Dependencies
+
+- `ash-lock` 0.2 (its `etcd` feature moved to `etcd-client` 0.21; the default
+  in-memory backend is unchanged), `ash-log` 0.1.1, `ash-fsm` 0.1.1, and `syn`
+  3.0.10 for the derive macros.
+
 ### Tooling
 
 - CI now also builds the docs with warnings as errors, builds and tests with
