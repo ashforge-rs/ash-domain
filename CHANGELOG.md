@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `record!` also accepts `name: value` pairs (`record! { title: "x", done: false }`)
   alongside `"key" => value`.
 - `impl From<Option<T>> for Value`: `None` becomes `Value::Null`.
+- `filter!(Type: condition)` writes a `Filter` as a Rust condition over a
+  derived resource's fields — `filter!(Todo: !done && (priority >= 3 || owner.is_null()))`.
+  Field names and value types are checked at compile time; `field == None`
+  (which never matches) is rejected in favour of `field.is_null()`.
+  `field!(Type: name)` is a compile-checked attribute name, e.g. for sorting.
 
 ### Changed (breaking)
 

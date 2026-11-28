@@ -707,6 +707,74 @@ pub use ash_domain_macros::ValueEnum;
 #[cfg(feature = "derive")]
 pub use ash_domain_macros::{change, computer, handler, policy, preparation, validation};
 
+/// A [`Filter`] written as a Rust condition over a resource's fields, checked
+/// at compile time.
+///
+/// `filter!(Type: condition)` takes a derived resource type and a condition
+/// built from `field <op> value` comparisons (`==`, `!=`, `<`, `<=`, `>`,
+/// `>=`), a bare boolean `field` (meaning `field == true`),
+/// `field.is_in(values)`, `field.is_null()`, `&&`, `||`, `!` and parentheses.
+/// Write `field.is_null()` rather than `field == None`, which the macro
+/// rejects because a comparison with null never matches. `{ expr }` splices in any [`Filter`] expression, such as a
+/// [`Filter::related`].
+///
+/// Every field must exist on the type, and every value must compare with the
+/// field's type in plain Rust — a typo or a mismatched type is a compile
+/// error, not a runtime [`Error::Invalid`].
+///
+/// ```
+/// use ash_domain::{filter, Filter, Resource};
+///
+/// #[derive(Resource, Default)]
+/// struct Todo {
+///     #[attribute(primary_key)]
+///     id: String,
+///     title: String,
+///     done: bool,
+///     priority: i64,
+///     owner: Option<String>,
+/// }
+///
+/// let min = 3;
+/// let f = filter!(Todo: !done && (priority >= min || owner.is_null()));
+/// assert_eq!(
+///     f,
+///     Filter::eq("done", true).not().and(Filter::gte("priority", 3).or(Filter::is_null("owner")))
+/// );
+///
+/// let f = filter!(Todo: title.is_in(["a", "b"]) && { Filter::related("tags", Filter::eq("name", "x")) });
+/// # let _ = f;
+/// ```
+///
+/// ```compile_fail
+/// # use ash_domain::{filter, Resource};
+/// # #[derive(Resource, Default)]
+/// # struct Todo { #[attribute(primary_key)] id: String, done: bool }
+/// let f = filter!(Todo: dnoe == false); // no such field
+/// ```
+///
+/// ```compile_fail
+/// # use ash_domain::{filter, Resource};
+/// # #[derive(Resource, Default)]
+/// # struct Todo { #[attribute(primary_key)] id: String, done: bool }
+/// let f = filter!(Todo: done == "yes"); // a bool does not compare with a &str
+/// ```
+#[cfg(feature = "derive")]
+pub use ash_domain_macros::filter;
+
+/// An attribute name, checked at compile time against a resource type's fields
+/// — for the places that take a name, such as sorting:
+///
+/// ```
+/// # use ash_domain::{field, Query, Resource};
+/// # #[derive(Resource, Default)]
+/// # struct Todo { #[attribute(primary_key)] id: String, priority: i64 }
+/// let q = Query::new("todo").sort_desc(field!(Todo: priority));
+/// assert_eq!(q.sort[0].attribute, "priority");
+/// ```
+#[cfg(feature = "derive")]
+pub use ash_domain_macros::field;
+
 /// Compile-time guarantees of the derive and step attributes, checked as
 /// `compile_fail` doctests.
 ///

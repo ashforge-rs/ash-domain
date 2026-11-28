@@ -24,7 +24,7 @@
 use std::sync::Arc;
 
 use ash_domain::datalayer::memory::InMemoryDataLayer;
-use ash_domain::{Context, Domain, Filter, Resource, Result, ValueEnum};
+use ash_domain::{Context, Domain, Resource, Result, ValueEnum, field, filter};
 
 /// A closed set of states for a todo. `#[derive(ValueEnum)]` makes it a real
 /// enum that stores as a string (`"open"`, `"done"`, …) but is typed and
@@ -105,10 +105,11 @@ async fn main() -> Result<()> {
     // The read builder: the resource is named once, by type, and the request is
     // refined by chaining. Reads borrow the context shared (`&ctx`), so they can
     // also run concurrently.
+    // `filter!` and `field!` check field names and value types at compile time.
     let listed: Vec<Todo> = domain
         .read::<Todo>(&ctx)
-        .filter(Filter::eq("owner", "alice"))
-        .sort_asc("message")
+        .filter(filter!(Todo: owner == "alice" && status != Status::Done))
+        .sort_asc(field!(Todo: message))
         .limit(10)
         .await?;
     println!("listed     {} todo(s)", listed.len());

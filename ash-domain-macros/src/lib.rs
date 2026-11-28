@@ -1551,6 +1551,173 @@ fn parse_computed(attrs: &[syn::Attribute]) -> syn::Result<Vec<proc_macro2::Toke
     Ok(out)
 }
 
+// ── compile-checked filters ─────────────────────────────────────────────────
+
+/// `Type: <expr>` — the input of `filter!`.
+struct FilterInput {
+    ty: syn::Type,
+    expr: syn::Expr,
+}
+
+impl syn::parse::Parse for FilterInput {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let ty = input.parse()?;
+        input.parse::<syn::Token![:]>()?;
+        let expr = input.parse()?;
+        Ok(Self { ty, expr })
+    }
+}
+
+/// `Type: field` — the input of `field!`.
+struct FieldInput {
+    ty: syn::Type,
+    field: syn::Ident,
+}
+
+impl syn::parse::Parse for FieldInput {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let ty = input.parse()?;
+        input.parse::<syn::Token![:]>()?;
+        let field = input.parse()?;
+        Ok(Self { ty, field })
+    }
+}
+
+const FILTER_HELP: &str = "expected `field <op> value` (op: == != < <= > >=), \
+    a boolean `field`, `field.is_in(values)`, `field.is_null()`, `&&`, `||`, `!`, \
+    parentheses, or `{ filter_expr }`";
+
+/// The field a comparison starts from: a bare identifier.
+fn filter_field(expr: &syn::Expr) -> syn::Result<&syn::Ident> {
+    match expr {
+        syn::Expr::Path(p) if p.qself.is_none() => p
+            .path
+            .get_ident()
+            .ok_or_else(|| syn::Error::new_spanned(expr, "expected a field name")),
+        _ => Err(syn::Error::new_spanned(
+            expr,
+            "the left side of a comparison must be a field name",
+        )),
+    }
+}
+
+/// Translate one filter expression. Each comparison also emits a never-called
+/// closure over `&Type` that performs the same comparison in plain Rust, so the
+/// compiler checks that the field exists and that the value compares with its
+/// type.
+fn filter_expr(ty: &syn::Type, expr: &syn::Expr) -> syn::Result<proc_macro2::TokenStream> {
+    use syn::{BinOp, Expr, UnOp};
+    Ok(match expr {
+        Expr::Paren(p) => filter_expr(ty, &p.expr)?,
+        Expr::Group(g) => filter_expr(ty, &g.expr)?,
+        Expr::Block(b) => {
+            // `{ expr }` — splice any `Filter` expression as-is.
+            let block = &b.block;
+            quote!(::ash_domain::Filter::from(#block))
+        }
+        Expr::Path(_) => {
+            // A bare boolean field: `done` means `done == true`.
+            let field = filter_field(expr)?;
+            quote!({
+                let _ = |__row: &#ty| -> bool { __row.#field };
+                ::ash_domain::Filter::eq(::core::stringify!(#field), true)
+            })
+        }
+        Expr::Unary(u) if matches!(u.op, UnOp::Not(_)) => {
+            let inner = filter_expr(ty, &u.expr)?;
+            quote!(::std::ops::Not::not(#inner))
+        }
+        Expr::Binary(b) => {
+            let combine = match b.op {
+                BinOp::And(_) => Some(quote!(and)),
+                BinOp::Or(_) => Some(quote!(or)),
+                _ => None,
+            };
+            if let Some(method) = combine {
+                let left = filter_expr(ty, &b.left)?;
+                let right = filter_expr(ty, &b.right)?;
+                return Ok(quote!(#left.#method(#right)));
+            }
+            let ctor = match b.op {
+                BinOp::Eq(_) => quote!(eq),
+                BinOp::Ne(_) => quote!(ne),
+                BinOp::Lt(_) => quote!(lt),
+                BinOp::Le(_) => quote!(lte),
+                BinOp::Gt(_) => quote!(gt),
+                BinOp::Ge(_) => quote!(gte),
+                _ => return Err(syn::Error::new_spanned(expr, FILTER_HELP)),
+            };
+            let field = filter_field(&b.left)?;
+            let op = &b.op;
+            let value = &b.right;
+            // A comparison with null is never true (SQL semantics), so
+            // `field == None` would silently match nothing.
+            if let syn::Expr::Path(p) = &**value
+                && p.path.is_ident("None")
+            {
+                return Err(syn::Error::new_spanned(
+                    value,
+                    "a comparison with `None` never matches; use `field.is_null()` \
+                     (or `!field.is_null()`)",
+                ));
+            }
+            quote!({
+                let _ = |__row: &#ty| {
+                    let _ = __row.#field #op #value;
+                };
+                ::ash_domain::Filter::#ctor(::core::stringify!(#field), #value)
+            })
+        }
+        Expr::MethodCall(m) => {
+            let field = filter_field(&m.receiver)?;
+            let check = quote!(let _ = |__row: &#ty| { let _ = &__row.#field; };);
+            match (m.method.to_string().as_str(), m.args.len()) {
+                ("is_null", 0) => quote!({
+                    #check
+                    ::ash_domain::Filter::is_null(::core::stringify!(#field))
+                }),
+                ("is_in", 1) => {
+                    let values = &m.args[0];
+                    quote!({
+                        #check
+                        ::ash_domain::Filter::is_in(::core::stringify!(#field), #values)
+                    })
+                }
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        &m.method,
+                        "expected `.is_in(values)` or `.is_null()`",
+                    ));
+                }
+            }
+        }
+        _ => return Err(syn::Error::new_spanned(expr, FILTER_HELP)),
+    })
+}
+
+/// A [`Filter`](https://docs.rs/ash-domain/latest/ash_domain/enum.Filter.html)
+/// written as a Rust condition over a resource's fields, checked at compile
+/// time. See `ash_domain::filter!`.
+#[proc_macro]
+pub fn filter(input: TokenStream) -> TokenStream {
+    let FilterInput { ty, expr } = parse_macro_input!(input as FilterInput);
+    filter_expr(&ty, &expr)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// A resource attribute's name, checked at compile time against the type's
+/// fields. See `ash_domain::field!`.
+#[proc_macro]
+pub fn field(input: TokenStream) -> TokenStream {
+    let FieldInput { ty, field } = parse_macro_input!(input as FieldInput);
+    quote!({
+        let _ = |__row: &#ty| { let _ = &__row.#field; };
+        ::core::stringify!(#field)
+    })
+    .into()
+}
+
 // ── pipeline steps as functions ─────────────────────────────────────────────
 
 /// Which trait a step attribute implements, and how.
