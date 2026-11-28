@@ -21,12 +21,14 @@
 //! The generated code is three impls:
 //!
 //! * `impl ash_domain::Resource` — the resource name (from `#[resource(name =
-//!   "…")]`, defaulting to the lower-cased type name), one [`Attribute`] per
+//!   "…")]`, defaulting to the lower-cased type name), one `Attribute` per
 //!   field (its type inferred from the Rust type and refined by
 //!   `#[attribute(...)]`), a default set of CRUD actions, and `type Data =
-//!   Self`. Declare **custom actions** with a repeatable
-//!   `#[action(update, name = "completed")]` (kinds: `create` / `update` /
-//!   `destroy` / `read`).
+//!   Self`. Declare **actions** and what they run with a repeatable
+//!   `#[action(update, name = "complete", change = mark_done, validate = …)]`
+//!   (kinds: `create` / `update` / `destroy` / `read` / `generic`; steps:
+//!   `change`, `validate`, `prepare`, `handler`), and append hand-built ones
+//!   with `#[resource(actions = path)]`.
 //! * `impl ash_domain::FromRecord` / `impl ash_domain::IntoRecord` — field-by-field
 //!   conversions between the struct and the neutral `Record`, so
 //!   `domain.create::<Note>(…)` takes and returns a typed `Note`.
@@ -35,8 +37,10 @@
 //! `domain.read::<Note>(&ctx)`, and `domain.run::<Note>(&mut ctx, "completed",
 //! input)` for a custom action.
 //!
-//! Hand-write the impls when you need generic actions (which carry a handler) or
-//! bespoke pipelines beyond what `#[action(...)]` declares.
+//! The attribute macros [`change`](macro@change), [`validation`](macro@validation),
+//! [`preparation`](macro@preparation), [`policy`](macro@policy) and
+//! [`handler`](macro@handler) turn a plain function into a type implementing the
+//! matching trait, for use in `#[action(...)]` or anywhere the trait is expected.
 //!
 //! For a plain data type that is *not* a resource — a typed action-params
 //! struct, a read projection, a generic action's output — derive just the
@@ -57,7 +61,7 @@ use quote::quote;
 use syn::{Data, DeriveInput, Fields, Lit, Path, Type, parse_macro_input};
 
 /// The conversion strategy for a field, chosen from its Rust type. It decides
-/// how the field is read from / written to a [`Value`] in the generated
+/// how the field is read from / written to a `Value` in the generated
 /// `FromRecord` / `IntoRecord` impls.
 #[derive(Clone, Copy)]
 enum Conv {
@@ -68,10 +72,10 @@ enum Conv {
     Bytes,
     /// A `#[derive(ValueEnum)]` field: round-trips through the field type's own
     /// `FromValue` / `From<T> for Value` impls (string-backed), so a fixed set of
-    /// variants is stored as a [`Value::Str`] but typed as the enum in Rust.
+    /// variants is stored as a `Value::Str` but typed as the enum in Rust.
     Enum,
     /// An embedded resource: round-trips through `FromRecord`/`IntoRecord` and a
-    /// [`Value::Map`], carrying `is_list` for a `Vec<T>` embed.
+    /// `Value::Map`, carrying `is_list` for a `Vec<T>` embed.
     Embed {
         is_list: bool,
     },
@@ -85,7 +89,7 @@ enum Conv {
 /// created_timestamp, updated_timestamp, column = "...", embed,
 /// default = <literal>)]`. The core runs no built-in attribute validation;
 /// enforce presence/ranges/formats in a
-/// [`Validation`](ash_domain::action::Validation) on the action.
+/// `Validation` on the action.
 #[proc_macro_derive(
     Resource,
     attributes(resource, attribute, relationship, aggregate, action)
@@ -107,6 +111,7 @@ fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::To
     let mut resource_name = ident.to_string().to_lowercase();
     let mut table: Option<String> = None;
     let mut tenant: Option<proc_macro2::TokenStream> = None;
+    let mut extra_actions: Option<syn::Path> = None;
     for attr in &input.attrs {
         if attr.path().is_ident("resource") {
             attr.parse_nested_meta(|meta| {
@@ -126,9 +131,13 @@ fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::To
                 } else if meta.path.is_ident("tenant_layer") {
                     // Layer (schema/DB-per-tenant) strategy.
                     tenant = Some(quote!(::ash_domain::TenantStrategy::Layer));
+                } else if meta.path.is_ident("actions") {
+                    // A `fn() -> Vec<ActionDef>` whose actions are appended.
+                    extra_actions = Some(meta.value()?.parse()?);
                 } else {
                     return Err(meta.error(
-                        "unknown `resource` option (expected `name`, `table`, `tenant`, or `tenant_layer`)",
+                        "unknown `resource` option (expected `name`, `table`, `tenant`, \
+                         `tenant_layer`, or `actions`)",
                     ));
                 }
                 Ok(())
@@ -172,10 +181,20 @@ fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::To
         }
     });
 
-    // The resource's full action list: the set's defaults plus any declared
-    // custom actions.
-    let mut action_defs = actions.action_defs();
-    action_defs.extend(custom_action_defs);
+    // The resource's full action list: the set's defaults, each replaced by a
+    // declared action of the same name (so `#[action(create, name = "create",
+    // validate = …)]` gives the default create its behaviour), then the other
+    // declared actions, then the `#[resource(actions = …)]` hook's.
+    let mut action_defs = Vec::new();
+    let mut custom_action_defs = custom_action_defs;
+    for (name, def) in actions.action_defs() {
+        match custom_action_defs.iter().position(|(n, _)| *n == name) {
+            Some(i) => action_defs.push(custom_action_defs.remove(i).1),
+            None => action_defs.push(def),
+        }
+    }
+    action_defs.extend(custom_action_defs.into_iter().map(|(_, def)| def));
+    let extra_actions = extra_actions.map(|path| quote! { __actions.extend(#path()); });
 
     Ok(quote! {
         impl #impl_generics ::ash_domain::resource::Resource for #ident #ty_generics #where_clause {
@@ -187,7 +206,10 @@ fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::To
             }
 
             fn actions() -> ::std::vec::Vec<::ash_domain::action::ActionDef> {
-                ::std::vec![ #(#action_defs),* ]
+                #[allow(unused_mut)]
+                let mut __actions = ::std::vec![ #(#action_defs),* ];
+                #extra_actions
+                __actions
             }
 
             #table_method
@@ -220,7 +242,7 @@ fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::To
 }
 
 /// Derive `ash_domain::TypedQuery<B>` — the boilerplate `impl` block for a typed
-/// query reached through [`Domain::query`](ash_domain::Domain::query).
+/// query reached through `Domain::query`.
 ///
 /// A typed query is an ordinary read whose result is a **custom resource** (a
 /// projection or aggregation). Writing the trait impl by hand is repetitive — the
@@ -265,15 +287,15 @@ fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::To
 ///   and it is handed the `&Context<B>` so it can read the tenant / actor / args
 ///   it needs.
 /// - `backend = <Trait>` (optional, repeatable) — an extra bound on the backend
-///   `B` beyond [`Store`](ash_domain::Store), naming the capability trait that
+///   `B` beyond `Store`, naming the capability trait that
 ///   carries `run`. Omit when the method lives on `Store` itself.
 /// - `action = "<name>"` (optional) — authorize under this named read action of
 ///   the result resource instead of its first-declared read action.
 /// - `tenant_aware` (optional, bare flag) — assert that `run` scopes its own read
-///   by [`ctx.tenant()`](ash_domain::Context::tenant), so the domain admits it.
+///   by `ctx.tenant()`, so the domain admits it.
 ///   **Required** when the result `resource` is tenant-scoped, or the query is
 ///   refused with `MissingTenant` (see
-///   [`TypedQuery::tenant_aware`](ash_domain::TypedQuery::tenant_aware)); the
+///   `TypedQuery::tenant_aware`); the
 ///   `run` method must actually filter by the tenant.
 #[proc_macro_derive(TypedQuery, attributes(query))]
 pub fn derive_typed_query(input: TokenStream) -> TokenStream {
@@ -430,15 +452,17 @@ impl ActionSet {
     /// The default `ActionDef` elements this set generates, as individual
     /// expressions. `expand` splices these together with any custom-action defs
     /// into the resource's `actions()` list.
-    fn action_defs(self) -> Vec<proc_macro2::TokenStream> {
+    fn action_defs(self) -> Vec<(String, proc_macro2::TokenStream)> {
+        let def = |kind: &str| {
+            let ctor = syn::Ident::new(kind, proc_macro2::Span::call_site());
+            (
+                kind.to_string(),
+                quote!(::ash_domain::action::ActionDef::#ctor(#kind)),
+            )
+        };
         match self {
-            ActionSet::Crud => vec![
-                quote!(::ash_domain::action::ActionDef::create("create")),
-                quote!(::ash_domain::action::ActionDef::read("read")),
-                quote!(::ash_domain::action::ActionDef::update("update")),
-                quote!(::ash_domain::action::ActionDef::destroy("destroy")),
-            ],
-            ActionSet::ReadOnly => vec![quote!(::ash_domain::action::ActionDef::read("read"))],
+            ActionSet::Crud => vec![def("create"), def("read"), def("update"), def("destroy")],
+            ActionSet::ReadOnly => vec![def("read")],
         }
     }
 }
@@ -785,9 +809,9 @@ pub fn derive_into_record(input: TokenStream) -> TokenStream {
 ///
 /// This is how a resource field gets a real Rust enum instead of a bare
 /// `String`: mark the field `#[attribute(enumerate)]` on the resource and derive
-/// `ValueEnum` on its type. Each variant round-trips as a [`Value::Str`] of its
+/// `ValueEnum` on its type. Each variant round-trips as a `Value::Str` of its
 /// name (lower-cased by default, or a `#[value(rename = "...")]` override), and a
-/// string that matches no variant is an [`Error::Serialization`] on read — so an
+/// string that matches no variant is an `Error::Serialization` on read — so an
 /// unknown status can never enter a typed row.
 ///
 /// Only enums whose variants are all unit (no fields) are supported; a variant
@@ -1333,36 +1357,36 @@ fn parse_aggregates(attrs: &[syn::Attribute]) -> syn::Result<Vec<proc_macro2::To
     Ok(out)
 }
 
-/// The typed-method signature a custom action's kind implies.
+/// The kind a custom action declares.
+#[derive(Clone, Copy, PartialEq)]
 enum CustomKind {
-    /// A create-shaped write: `(domain, ctx, params) -> Self`.
     Create,
-    /// An update-shaped write: `(domain, ctx, id, params) -> Self`.
     Update,
-    /// A destroy-shaped write: `(domain, ctx, id) -> ()`.
     Destroy,
-    /// A read: `(domain, ctx, query) -> Vec<Self>`.
     Read,
+    Generic,
 }
 
-/// Parse repeatable container attributes declaring **custom actions** beyond the
-/// default CRUD set:
+/// Parse repeatable container attributes declaring actions beyond (or
+/// replacing) the default CRUD set, with the behaviour they run:
 ///
 /// ```ignore
-/// #[action(update, name = "completed")]   // Note::completed(&d, &mut ctx, id, params)
-/// #[action(read,   name = "recent")]      // Note::recent(&d, &mut ctx, query)
+/// #[action(update, name = "complete", change = MarkDone, validate = HasTitle)]
+/// #[action(read, name = "open", prepare = OnlyOpen)]
+/// #[action(generic, name = "export", handler = ExportCsv)]
 /// ```
 ///
-/// The attribute is *declarative*: it names the action and its shape so the derive
-/// can emit the matching [`ActionDef`] and a compile-checked typed method that
-/// dispatches through `Domain::run`. The action's **behavior** (e.g. the
-/// `Change` that sets `completed = true`) is attached separately as explicit code —
-/// the derive declares, it does not implement.
+/// Each `change` / `validate` / `prepare` / `handler` value is an expression
+/// whose type implements the matching trait (`Change`, `Validation`,
+/// `Preparation`, `GenericHandler`) — typically a unit struct, or a function
+/// annotated with `#[ash_domain::change]` and friends. `change`, `validate` and
+/// `prepare` are repeatable and run in order. A step the action's kind would
+/// never run is a compile error rather than a silent no-op.
 ///
-/// Generic actions are deliberately *not* declarable here: a generic action needs
-/// its handler at declaration time, so it stays on the hand-written `actions()`
-/// path. Returns the action definitions.
-fn parse_custom_actions(attrs: &[syn::Attribute]) -> syn::Result<Vec<proc_macro2::TokenStream>> {
+/// Returns `(name, ActionDef expression)` pairs.
+fn parse_custom_actions(
+    attrs: &[syn::Attribute],
+) -> syn::Result<Vec<(String, proc_macro2::TokenStream)>> {
     let mut defs = Vec::new();
 
     for attr in attrs {
@@ -1371,21 +1395,38 @@ fn parse_custom_actions(attrs: &[syn::Attribute]) -> syn::Result<Vec<proc_macro2
         }
         let mut name: Option<String> = None;
         let mut kind: Option<CustomKind> = None;
+        let mut changes: Vec<syn::Expr> = Vec::new();
+        let mut validations: Vec<syn::Expr> = Vec::new();
+        let mut preparations: Vec<syn::Expr> = Vec::new();
+        let mut handler: Option<syn::Expr> = None;
 
         attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("name") {
+            let path = &meta.path;
+            if path.is_ident("name") {
                 name = Some(str_value(&meta)?);
-            } else if meta.path.is_ident("create") {
+            } else if path.is_ident("create") {
                 kind = Some(CustomKind::Create);
-            } else if meta.path.is_ident("update") {
+            } else if path.is_ident("update") {
                 kind = Some(CustomKind::Update);
-            } else if meta.path.is_ident("destroy") {
+            } else if path.is_ident("destroy") {
                 kind = Some(CustomKind::Destroy);
-            } else if meta.path.is_ident("read") {
+            } else if path.is_ident("read") {
                 kind = Some(CustomKind::Read);
+            } else if path.is_ident("generic") {
+                kind = Some(CustomKind::Generic);
+            } else if path.is_ident("change") {
+                changes.push(meta.value()?.parse()?);
+            } else if path.is_ident("validate") {
+                validations.push(meta.value()?.parse()?);
+            } else if path.is_ident("prepare") {
+                preparations.push(meta.value()?.parse()?);
+            } else if path.is_ident("handler") {
+                handler = Some(meta.value()?.parse()?);
             } else {
                 return Err(meta.error(
-                    "unknown `action` option (expected a kind — `create`, `update`, `destroy`, or `read` — or `name = \"...\"`)",
+                    "unknown `action` option (expected a kind — `create`, `update`, `destroy`, \
+                     `read` or `generic` — `name = \"...\"`, or a step: `change = …`, \
+                     `validate = …`, `prepare = …`, `handler = …`)",
                 ));
             }
             Ok(())
@@ -1395,19 +1436,279 @@ fn parse_custom_actions(attrs: &[syn::Attribute]) -> syn::Result<Vec<proc_macro2
         let kind = kind.ok_or_else(|| {
             err(
                 attr,
-                "`action` requires a kind (`create`, `update`, `destroy`, or `read`)",
+                "`action` requires a kind (`create`, `update`, `destroy`, `read`, or `generic`)",
             )
         })?;
-        let def = match kind {
+
+        // Reject steps the kind never runs, instead of silently dropping them.
+        let writes = matches!(kind, CustomKind::Create | CustomKind::Update);
+        if !writes && !changes.is_empty() {
+            return Err(err(
+                attr,
+                "`change` runs only on `create` and `update` actions",
+            ));
+        }
+        if !writes && !validations.is_empty() {
+            return Err(err(
+                attr,
+                "`validate` runs only on `create` and `update` actions",
+            ));
+        }
+        if kind != CustomKind::Read && !preparations.is_empty() {
+            return Err(err(attr, "`prepare` runs only on `read` actions"));
+        }
+        if kind != CustomKind::Generic && handler.is_some() {
+            return Err(err(attr, "`handler` is only for `generic` actions"));
+        }
+
+        let mut def = match kind {
             CustomKind::Read => quote!(::ash_domain::action::ActionDef::read(#name)),
             CustomKind::Create => quote!(::ash_domain::action::ActionDef::create(#name)),
             CustomKind::Update => quote!(::ash_domain::action::ActionDef::update(#name)),
             CustomKind::Destroy => quote!(::ash_domain::action::ActionDef::destroy(#name)),
+            CustomKind::Generic => {
+                let handler = handler
+                    .ok_or_else(|| err(attr, "a `generic` action requires `handler = …`"))?;
+                quote!(::ash_domain::action::ActionDef::generic(
+                    #name,
+                    ::std::sync::Arc::new(#handler)
+                ))
+            }
         };
-        defs.push(def);
+        for c in changes {
+            def = quote!(#def.change(::std::sync::Arc::new(#c)));
+        }
+        for v in validations {
+            def = quote!(#def.validate(::std::sync::Arc::new(#v)));
+        }
+        for p in preparations {
+            def = quote!(#def.prepare(::std::sync::Arc::new(#p)));
+        }
+        defs.push((name, def));
     }
 
     Ok(defs)
+}
+
+// ── pipeline steps as functions ─────────────────────────────────────────────
+
+/// Which trait a step attribute implements, and how.
+#[derive(Clone, Copy)]
+enum Step {
+    Change,
+    Validation,
+    Preparation,
+    Policy,
+    Handler,
+}
+
+impl Step {
+    fn attr(self) -> &'static str {
+        match self {
+            Step::Change => "change",
+            Step::Validation => "validation",
+            Step::Preparation => "preparation",
+            Step::Policy => "policy",
+            Step::Handler => "handler",
+        }
+    }
+
+    fn signature(self) -> &'static str {
+        match self {
+            Step::Change => "async fn name(cs: &mut Changeset) -> Result<()>",
+            Step::Validation => "async fn name(cs: &Changeset) -> Result<()>",
+            Step::Preparation => "async fn name(query: &mut Query) -> Result<()>",
+            Step::Policy => "fn name(req: &PolicyRequest) -> Decision",
+            Step::Handler => {
+                "async fn name(cs: &mut Changeset, ctx: &mut HandlerContext) -> Result<Value>"
+            }
+        }
+    }
+
+    fn arity(self) -> usize {
+        match self {
+            Step::Handler => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// Add `<'_>` to a borrowed `PolicyRequest` / `HandlerContext` written without
+/// its lifetime, which an `async fn` in a trait impl cannot elide.
+fn add_elided_lifetimes(ty: &mut syn::Type) {
+    if let syn::Type::Reference(r) = ty {
+        add_elided_lifetimes(&mut r.elem);
+    } else if let syn::Type::Path(p) = ty
+        && let Some(last) = p.path.segments.last_mut()
+        && (last.ident == "PolicyRequest" || last.ident == "HandlerContext")
+        && last.arguments.is_empty()
+    {
+        last.arguments = syn::PathArguments::AngleBracketed(syn::parse_quote!(<'_>));
+    }
+}
+
+/// Turn `fn name(args) -> R { body }` into a unit struct `name` implementing the
+/// step's trait with `body`, so it can be named in `#[action(change = name)]`.
+fn expand_step(
+    step: Step,
+    attr: TokenStream,
+    item: TokenStream,
+) -> syn::Result<proc_macro2::TokenStream> {
+    if !attr.is_empty() {
+        return Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            format!("`#[{}]` takes no arguments", step.attr()),
+        ));
+    }
+    let mut f: syn::ItemFn = syn::parse(item)?;
+    let wrong_shape = || {
+        syn::Error::new_spanned(
+            &f.sig,
+            format!(
+                "`#[{}]` expects a free function `{}`",
+                step.attr(),
+                step.signature()
+            ),
+        )
+    };
+    if !f.sig.generics.params.is_empty()
+        || f.sig.inputs.len() != step.arity()
+        || f.sig
+            .inputs
+            .iter()
+            .any(|a| matches!(a, syn::FnArg::Receiver(_)))
+    {
+        return Err(wrong_shape());
+    }
+    for arg in f.sig.inputs.iter_mut() {
+        if let syn::FnArg::Typed(t) = arg {
+            add_elided_lifetimes(&mut t.ty);
+        }
+    }
+
+    let syn::ItemFn {
+        attrs,
+        vis,
+        sig,
+        block,
+        ..
+    } = &f;
+    let name = &sig.ident;
+    let inputs = &sig.inputs;
+    let output = &sig.output;
+
+    let method = match step {
+        Step::Change => quote! {
+            impl ::ash_domain::action::Change for #name {
+                async fn change(&self, #inputs) #output #block
+            }
+        },
+        Step::Validation => quote! {
+            impl ::ash_domain::action::Validation for #name {
+                async fn validate(&self, #inputs) #output #block
+            }
+        },
+        Step::Preparation => quote! {
+            impl ::ash_domain::action::Preparation for #name {
+                async fn prepare(&self, #inputs) #output #block
+            }
+        },
+        Step::Policy => quote! {
+            impl ::ash_domain::Policy for #name {
+                async fn authorize(&self, #inputs) #output #block
+            }
+        },
+        Step::Handler => quote! {
+            impl ::ash_domain::action::GenericHandler for #name {
+                async fn run(
+                    &self,
+                    _changeset: &mut ::ash_domain::action::Changeset,
+                    _store: ::std::option::Option<&dyn ::ash_domain::Store>,
+                ) -> ::ash_domain::Result<::ash_domain::Value> {
+                    ::std::result::Result::Err(::ash_domain::Error::invalid(concat!(
+                        "handler `",
+                        stringify!(#name),
+                        "` needs a HandlerContext: run its action through the Domain"
+                    )))
+                }
+                async fn run_ctx(&self, #inputs) #output #block
+            }
+        },
+    };
+
+    Ok(quote! {
+        #(#attrs)*
+        #[allow(non_camel_case_types)]
+        #[derive(Clone, Copy, Debug, Default)]
+        #vis struct #name;
+
+        #[::ash_domain::async_trait]
+        #method
+    })
+}
+
+/// Write a `Change` as a function:
+///
+/// ```ignore
+/// #[ash_domain::change]
+/// async fn mark_done(cs: &mut Changeset) -> Result<()> {
+///     cs.set_attribute("done", true);
+///     Ok(())
+/// }
+///
+/// #[derive(Resource)]
+/// #[action(update, name = "complete", change = mark_done)]
+/// struct Todo { /* … */ }
+/// ```
+///
+/// The function becomes a unit struct of the same name implementing the trait,
+/// so it can be named in `#[action(change = …)]` or passed to
+/// `ActionDef::change(Arc::new(mark_done))`.
+#[proc_macro_attribute]
+pub fn change(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand_step(Step::Change, attr, item)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Write a `Validation` as a function:
+/// `async fn name(cs: &Changeset) -> Result<()>`. See [`macro@change`].
+#[proc_macro_attribute]
+pub fn validation(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand_step(Step::Validation, attr, item)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Write a `Preparation` as a function:
+/// `async fn name(query: &mut Query) -> Result<()>`. See [`macro@change`].
+#[proc_macro_attribute]
+pub fn preparation(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand_step(Step::Preparation, attr, item)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Write a `Policy` as a function:
+/// `fn name(req: &PolicyRequest) -> Decision` (or `async fn`). See
+/// [`macro@change`].
+#[proc_macro_attribute]
+pub fn policy(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand_step(Step::Policy, attr, item)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Write a generic action's `GenericHandler`
+/// as a function:
+/// `async fn name(cs: &mut Changeset, ctx: &mut HandlerContext) -> Result<Value>`.
+/// Name it in `#[action(generic, name = "…", handler = name)]`. See
+/// [`macro@change`].
+#[proc_macro_attribute]
+pub fn handler(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand_step(Step::Handler, attr, item)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
 }
 
 /// Read a `name = "value"` string from a nested-meta entry.

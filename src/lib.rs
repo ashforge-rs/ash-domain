@@ -248,13 +248,20 @@ pub use value::{FromRecord, FromValue, IntoRecord, Record, Value};
 ///   relationship = "...", field = "...")]`, repeatable (`field` for
 ///   sum/min/max). Computed fields reference a `Computer` type, so they stay a
 ///   hand-written [`Resource::computed`] override.
-/// - Custom actions: `#[action(update, name = "completed")]` (repeatable) declares
-///   an action beyond the CRUD set, run with
+/// - Actions: `#[action(<kind>, name = "...", …)]` (repeatable) declares an
+///   action beyond the CRUD set — or, with a default's name (`"create"`, …),
+///   replaces that default — together with what it runs:
+///   `change = …` / `validate = …` for `create` and `update`, `prepare = …` for
+///   `read`, `handler = …` for `generic` (kinds: `create` / `update` /
+///   `destroy` / `read` / `generic`). Each value is an expression implementing
+///   the step's trait, typically a function marked
+///   [`#[change]`](macro@change) and friends; `change` / `validate` / `prepare`
+///   are repeatable and run in order. A step on a kind that never runs it is a
+///   compile error. Run a custom action with
 ///   `domain.run::<Note>(&mut ctx, "completed", ActionInput::update(id, params))`
-///   (a custom read: `domain.read::<Note>(&ctx).action("recent")`). The
-///   attribute names the action and its kind (`create` / `update` / `destroy` /
-///   `read`); generic actions, which need a handler at declaration, stay on the
-///   hand-written `actions()` path.
+///   (a custom read: `domain.read::<Note>(&ctx).action("recent")`).
+/// - Anything more: `#[resource(actions = path)]` names a
+///   `fn() -> Vec<ActionDef>` whose actions are appended.
 ///
 /// A derived resource hands back **its own struct** — `#[derive(Resource)]` also
 /// generates the [`FromRecord`]/[`IntoRecord`] conversions, so
@@ -635,3 +642,116 @@ pub use ash_domain_macros::IntoRecord;
 /// ```
 #[cfg(feature = "derive")]
 pub use ash_domain_macros::ValueEnum;
+
+/// Write a pipeline step or policy as a plain function. Each attribute turns
+/// the function into a unit struct of the same name implementing the matching
+/// trait, so it can be named in `#[action(change = …)]` (and friends) or wrapped
+/// in an `Arc` for [`ActionDef`] / [`ScopedPolicy`]:
+///
+/// | attribute        | signature                                                        | implements |
+/// |------------------|------------------------------------------------------------------|------------|
+/// | `#[change]`      | `async fn f(cs: &mut Changeset) -> Result<()>`                   | [`Change`] |
+/// | `#[validation]`  | `async fn f(cs: &Changeset) -> Result<()>`                       | [`Validation`] |
+/// | `#[preparation]` | `async fn f(query: &mut Query) -> Result<()>`                    | [`Preparation`] |
+/// | `#[policy]`      | `fn f(req: &PolicyRequest) -> Decision`                          | [`Policy`] |
+/// | `#[handler]`     | `async fn f(cs: &mut Changeset, ctx: &mut HandlerContext) -> Result<Value>` | [`GenericHandler`] |
+///
+/// ```
+/// use std::sync::Arc;
+/// use ash_domain::action::Changeset;
+/// use ash_domain::datalayer::memory::InMemoryDataLayer;
+/// use ash_domain::{Context, Domain, Error, Record, Resource, Result, Value};
+///
+/// #[ash_domain::change]
+/// async fn mark_done(cs: &mut Changeset) -> Result<()> {
+///     cs.set_attribute("done", true);
+///     Ok(())
+/// }
+///
+/// #[ash_domain::validation]
+/// async fn has_title(cs: &Changeset) -> Result<()> {
+///     match cs.attribute("title").and_then(Value::as_str) {
+///         Some(t) if !t.trim().is_empty() => Ok(()),
+///         _ => Err(Error::invalid_field("title", "title must not be blank")),
+///     }
+/// }
+///
+/// #[derive(Resource, Default)]
+/// #[action(create, name = "create", validate = has_title)]
+/// #[action(update, name = "complete", change = mark_done)]
+/// struct Todo {
+///     #[attribute(primary_key)]
+///     id: String,
+///     title: String,
+///     #[attribute(default = false)]
+///     done: bool,
+/// }
+///
+/// # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+/// let domain = Domain::builder().register::<Todo>().permissive().build();
+/// let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
+///
+/// let blank = domain.create::<Todo>(&mut ctx, Record::from_iter([("title", " ")])).await;
+/// assert!(blank.is_err());
+///
+/// let todo = domain.create::<Todo>(&mut ctx, Record::from_iter([("title", "ship")])).await?;
+/// let done: Todo = domain
+///     .run::<Todo>(&mut ctx, "complete", ash_domain::ActionInput::update(todo.id, Record::new()))
+///     .await?
+///     .into_data()?;
+/// assert!(done.done);
+/// # Ok::<(), ash_domain::Error>(())
+/// # }).unwrap();
+/// ```
+#[cfg(feature = "derive")]
+pub use ash_domain_macros::{change, handler, policy, preparation, validation};
+
+/// Compile-time guarantees of the derive and step attributes, checked as
+/// `compile_fail` doctests.
+///
+/// A step on an action kind that never runs it is an error, not a no-op:
+///
+/// ```compile_fail
+/// # use ash_domain::{Resource, Result, action::Changeset};
+/// #[ash_domain::change]
+/// async fn touch(cs: &mut Changeset) -> Result<()> { let _ = cs; Ok(()) }
+///
+/// #[derive(Resource, Default)]
+/// #[action(destroy, name = "purge", change = touch)] // destroys run no changes
+/// struct Note { #[attribute(primary_key)] id: String }
+/// ```
+///
+/// ```compile_fail
+/// # use ash_domain::{Resource, Result, Query};
+/// #[ash_domain::preparation]
+/// async fn scope(q: &mut Query) -> Result<()> { let _ = q; Ok(()) }
+///
+/// #[derive(Resource, Default)]
+/// #[action(update, name = "touch", prepare = scope)] // preparations are for reads
+/// struct Note { #[attribute(primary_key)] id: String }
+/// ```
+///
+/// A generic action needs its handler:
+///
+/// ```compile_fail
+/// # use ash_domain::Resource;
+/// #[derive(Resource, Default)]
+/// #[action(generic, name = "export")]
+/// struct Note { #[attribute(primary_key)] id: String }
+/// ```
+///
+/// A step function must have the step's signature:
+///
+/// ```compile_fail
+/// # use ash_domain::{Result, action::Changeset};
+/// #[ash_domain::change]
+/// async fn two_args(cs: &mut Changeset, extra: u8) -> Result<()> { let _ = (cs, extra); Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use ash_domain::{Result, action::Changeset};
+/// #[ash_domain::validation] // a validation borrows the changeset immutably
+/// async fn mutates(cs: &mut Changeset) -> Result<()> { let _ = cs; Ok(()) }
+/// ```
+#[cfg(doctest)]
+mod derive_compile_fail {}

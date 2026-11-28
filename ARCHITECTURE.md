@@ -604,12 +604,11 @@ entry point they wrap.
 //    the default CRUD actions (`create` / `read` / `update` / `destroy`),
 //    `type Data = Self`, and the Record conversions.
 //
-//    `#[action(update, name = "complete")]` declares ONE custom action beyond the
-//    CRUD set. The attribute only *declares* the action — its behavior (below)
-//    is attached as explicit code.
+//    `#[action(update, name = "complete", change = mark_done)]` declares ONE
+//    custom action beyond the CRUD set and the change it runs (below).
 #[derive(Resource, Default)]
 #[resource(name = "todo")]
-#[action(update, name = "complete")]
+#[action(update, name = "complete", change = mark_done)]
 struct Todo {
     #[attribute(primary_key)]
     id: String,
@@ -622,17 +621,13 @@ struct Todo {
     created_at: i64,
 }
 
-// 1b. Behavior for the custom action: a `Change` that forces `done = true`.
-//     Because the derive owns `actions()`, attaching it today means
-//     hand-writing `actions()` with `ActionDef::update("complete").change(..)`.
-//     A derived read value rounds out the shape.
-struct MarkDone;
-#[async_trait]
-impl Change for MarkDone {
-    async fn change(&self, cs: &mut Changeset) -> Result<()> {
-        cs.set_attribute("done", true);  // the caller need not pass it
-        Ok(())
-    }
+// 1b. Behavior for the custom action: a `Change` that forces `done = true`,
+//     written as a function. `#[ash_domain::change]` turns it into a type
+//     implementing `Change`, which `change = mark_done` above names.
+#[ash_domain::change]
+async fn mark_done(cs: &mut Changeset) -> Result<()> {
+    cs.set_attribute("done", true);  // the caller need not pass it
+    Ok(())
 }
 // (Todo also exposes a derived `age_days` computed field, resolved per row.)
 

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `#[action(...)]` on `#[derive(Resource)]` attaches behaviour: `change = …`,
+  `validate = …` (create / update), `prepare = …` (read) and `handler = …` for
+  the new `generic` kind. Declaring an action with a default's name (`"create"`,
+  …) replaces that default. A step on a kind that never runs it is a compile
+  error. `#[resource(actions = path)]` appends hand-built `ActionDef`s.
+- Attribute macros `#[ash_domain::change]`, `#[validation]`, `#[preparation]`,
+  `#[policy]` and `#[handler]` turn a plain function into a type implementing
+  `Change`, `Validation`, `Preparation`, `Policy` or `GenericHandler`.
+
 ### Changed (breaking)
 
 - `ActionKind::Write` is replaced by `Create`, `Update` and `Destroy`, and
