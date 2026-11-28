@@ -1,8 +1,8 @@
-//! Authorization: the [`Policy`] seam and the [`PolicySet`] that scopes it.
+//! Authorization: the [`Policy`] trait and the [`PolicySet`] that scopes it.
 //!
 //! A policy runs before an action commits (and, for reads, before returned
 //! fields are handed back) and decides whether the actor is allowed to proceed.
-//! Authorization is first-class in Ash-style frameworks, so it is a core seam
+//! Authorization is first-class in Ash-style frameworks, so it is a core trait
 //! here; real policy engines are extensions or consumer code.
 //!
 //! Operations are **default-deny**: an operation is forbidden unless some

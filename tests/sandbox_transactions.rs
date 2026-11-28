@@ -157,7 +157,7 @@ async fn an_outbox_row_is_staged_inside_the_write_transaction() -> Result<()> {
         .await?;
 
     // Both writes are inside the same transaction, and the outbox row is staged
-    // *before* the commit — the atomicity the seam promises.
+    // *before* the commit — the atomicity staging promises.
     let ops: Vec<String> = sb
         .effects
         .all()

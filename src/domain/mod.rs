@@ -529,7 +529,7 @@ impl Domain {
         );
 
         // Time the pipeline only when a metrics sink is registered; otherwise this
-        // is `None` and no clock is read (the seam is truly zero-cost when unset).
+        // is `None` and no clock is read (metrics are truly zero-cost when unset).
         let started = self.metrics.as_ref().map(|_| std::time::Instant::now());
         let kind = def.kind;
 

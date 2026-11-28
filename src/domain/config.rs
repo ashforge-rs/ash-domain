@@ -67,7 +67,7 @@ pub(crate) struct DomainConfig {
     /// Extensions applied to every action.
     pub(crate) extensions: Vec<Arc<dyn Extension>>,
     /// [`EventHandler`]s handed the [`DomainEvent`](crate::DomainEvent) produced after every
-    /// committed action (default: none). This is the seam pub/sub, audit
+    /// committed action (default: none). This is the hook pub/sub, audit
     /// persistence, job-enqueue-on-write, and webhook fan-out build on: a
     /// handler decides what each event becomes.
     pub(crate) event_handlers: Vec<Arc<dyn EventHandler>>,

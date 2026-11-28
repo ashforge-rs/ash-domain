@@ -6,8 +6,8 @@
 `ash-domain` is a resource-oriented domain framework. You declare **resources**
 (typed attributes + actions), register them in a **`Domain`**, and run actions
 through a per-request **`Context`**. Everything else — storage, authorization,
-side effects, time, id generation — is a pluggable **seam** behind an
-object-safe, `Send + Sync` trait. The core defines *what* each thing is and
+side effects, time, id generation — is an object-safe, `Send + Sync`
+**trait** you can implement yourself. The core defines *what* each thing is and
 *how* it's requested; it ships almost no engine (one in-memory data layer, a
 system clock, a UUID generator). You extend the framework by implementing a
 trait on your own type.
@@ -18,7 +18,7 @@ trait on your own type.
   takes and returns a `Todo`.
 - **Resources are types, not values** — a resource's schema is associated
   `const`s and functions; you never instantiate one.
-- **`Send + Sync` throughout** — every seam trait requires it and `Domain` holds
+- **`Send + Sync` throughout** — every extension trait requires it and `Domain` holds
   only `Arc` fields, so a `Domain` is `Send + Sync + Clone`: build on one thread,
   run on another, or clone across a thread pool.
 - **Fail-closed by default** — authorization runs before anything observable on
@@ -40,16 +40,16 @@ authorized, so one denied row persists none of the batch. Batch size is bounded
 by `DomainBuilder::max_batch` (`DEFAULT_MAX_BATCH` = 1,000), checked before a
 single row is staged.
 
-**Transactions are an optional seam.** A `Store` may implement
+**Transactions are optional.** A `Store` may implement
 [`Store::begin`](src/context.rs) to hand the executor a
 [`Transaction`](src/datalayer.rs) (itself a `DataLayer`); the CRUD write pipeline
 then persists and runs `after_action` **inside** it and commits after — so a
 failure before the commit rolls the write back. A store that declines (the
 default) keeps the immediate-commit path. **Event delivery stays post-commit and best-effort by
 default** — so the "an `Err` can be returned on a committed row" contract narrows
-to just the event tail. See `docs/transaction-seam.md`.
+to just the event tail. See `docs/transactions.md`.
 
-**That last gap closes with the outbox seam.** `EventStager::stage` is handed
+**That last gap closes with the outbox.** `EventStager::stage` is handed
 each event *before* the commit, together with the transaction's own `DataLayer`
 view, so a handler can write an outbox row in the same transaction as the write
 it announces: the row and its event commit together, and a staging failure rolls
@@ -64,7 +64,7 @@ downgrade the guarantee.
 resource's attributes are runtime metadata, and mapping or evolving them against a
 storage schema is the `DataLayer` implementor's concern, not the core's. It also
 ships no transaction *runtime* (no 2PC, no distributed coordination, no outbox) —
-the seam above only *uses* whatever atomicity a `Store` provides.
+the transaction support above only *uses* whatever atomicity a `Store` provides.
 
 ---
 
@@ -175,7 +175,7 @@ flowchart LR
   opt-out; the cost of a deep load is multiplicative in a way a row bound cannot
   cap.
 
-### Optimistic concurrency — the lost-update seam
+### Optimistic concurrency — preventing lost updates
 
 A read-modify-write through `update` is two round trips, and between them another
 writer can land. Without a version check the second write silently overwrites the
@@ -240,7 +240,7 @@ Because the method is generic over the query type, it can't ride the erased
 struct TodoStatsByOwner { owner_id: String, open_count: i64, done_count: i64 }
 
 // A capability the query needs; the concrete backend implements the ones it
-// supports (this is the "impl your own thing" seam — one trait per query).
+// supports (this is where your own code plugs in — one trait per query).
 #[async_trait]
 trait TodoStats {
     async fn todo_stats_by_owner(&self) -> Result<Vec<Record>>;
@@ -328,7 +328,7 @@ flowchart TB
     POLS["PolicySet"]
   end
 
-  subgraph seams["Seam layer — object-safe traits"]
+  subgraph traits["Trait layer — object-safe traits you implement"]
     direction LR
     DLT["DataLayer"]
     PC["Policy"]

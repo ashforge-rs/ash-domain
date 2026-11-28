@@ -543,7 +543,7 @@ pub trait Preparation: Send + Sync {
 /// Transforms a changeset: sets attributes, derives values, or rejects the
 /// action by returning `Err`.
 ///
-/// This is the single write-pipeline seam. Deriving a value and rejecting bad
+/// This is the single write-pipeline step. Deriving a value and rejecting bad
 /// input are the same shape — implement the trait on your own type:
 ///
 /// ```

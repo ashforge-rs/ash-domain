@@ -1,4 +1,4 @@
-//! End-to-end coverage for **orderly domain shutdown** — the `Closable` seam,
+//! End-to-end coverage for **orderly domain shutdown** — the `Closable` trait,
 //! the close gate, and `Domain::close`.
 //!
 //! These assert *observable behavior*: a closing domain refuses new work with

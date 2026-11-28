@@ -1,8 +1,8 @@
-# Design: the Transaction seam
+# Design: transactions
 
 Status: **implemented.** Closes the one correctness gap `ARCHITECTURE.md`
-documented as "out of scope": the core had no transaction / unit-of-work seam, so
-`persist → events` was non-atomic. The seam is now optional on `Store`; event
+documented as "out of scope": the core had no transactions or unit of work, so
+`persist → events` was non-atomic. Transactions are now optional on `Store`; event
 delivery stays post-commit and best-effort by design.
 
 **How open question #1 resolved.** Rather than a separate `run_tx` entry
@@ -12,7 +12,8 @@ optional `aggregate` push-down. The one write path checks it; a store that
 declines is byte-for-byte the old path. No forked entry point, one bound
 (`Store`), and existing backends are untouched.
 
-The goal is a **seam, not an engine** — the same shape as every M1–M5 addition.
+The goal is **a trait, not an engine** — the core defines the interface and
+leaves the implementation to the store.
 The core gains an *optional* atomicity boundary it uses **when the `Store`
 provides one** and degrades from **explicitly** when it does not. No transaction
 runtime, no two-phase commit, no distributed coordination in the core.
@@ -41,10 +42,10 @@ Two consequences, both documented in `ARCHITECTURE.md`:
 The gap is *only* that the core cannot ask the layer to **defer the commit** until
 the pipeline has succeeded. Everything else about the pipeline is already correct.
 
-## The seam
+## The traits
 
 Add an **optional** transaction capability to the persistence side. Two moving
-parts, both object-safe and `Send + Sync` (like every seam):
+parts, both object-safe and `Send + Sync` (like every extension trait):
 
 ```rust
 /// An open unit of work over a DataLayer. CRUD ops issued through it are staged
@@ -117,7 +118,7 @@ fallback.
    transaction handle to live on the context for the action's span.
 
 3. **Locks vs. transaction ordering.** `before_action` acquires locks *before*
-   `begin` today. Under the seam, should the lock span the transaction (acquire →
+   `begin` today. With transactions, should the lock span the transaction (acquire →
    begin → … → commit → release)? Almost certainly yes — a lock that releases
    before commit defeats single-writer. The `ActionHold` guards already live to
    the end of the method, so this mostly falls out, but it must be stated.
@@ -136,12 +137,12 @@ fallback.
 
 - Not a transaction *manager* / connection pool — the `Store` owns connections.
 - Not distributed transactions, sagas, or 2PC — out of scope, forever.
-- Not an outbox *engine* — but the seam is now open to one. `EventStager::stage`
+- Not an outbox *engine* — but the hook is now open to one. `EventStager::stage`
   is handed each event before the commit, with the transaction's own `DataLayer`
   view, so a consumer's handler can write an outbox row in the same transaction
   as the write. The core supplies no outbox table, no relay and no delivery
   guarantee of its own; it only lends the transaction it already had. See
-  "The outbox seam" below.
+  "The outbox" below.
 - Not mandatory — a `Store` opts in; every existing backend keeps working
   unchanged.
 
@@ -158,7 +159,7 @@ fallback.
 - A `sandbox` ordering assertion: `begin → persist → after_action → commit → emit`.
 ```
 
-## The outbox seam (follow-on, implemented)
+## The outbox (follow-on, implemented)
 
 The transaction above made *row + extensions* atomic and left events as the
 explicit best-effort tail. `EventStager::stage` closes that tail for handlers

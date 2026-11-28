@@ -737,7 +737,7 @@ impl Domain {
     /// # Failure after commit
     ///
     /// This runs **after the write is already persisted**, and the write cannot
-    /// be rolled back — the core has no transaction seam. Delivery is therefore
+    /// be rolled back — the store has no transactions. Delivery is therefore
     /// **best-effort, in-process, and un-retried**: handlers are invoked in
     /// registration order, and the **first** one to return `Err` stops the scan
     /// (later handlers do *not* run) and propagates that error up as the action's

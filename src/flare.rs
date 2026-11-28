@@ -2,7 +2,7 @@
 //! [`DomainWorker`] adapter.
 //!
 //! `ash-domain` models *what an action is* — resources, authorization,
-//! redaction, the typed-query seam — and ships **no runtime**: it never spawns a
+//! redaction, typed queries — and ships **no runtime**: it never spawns a
 //! task and owns no process lifecycle. `ash-flare` is the missing half: an
 //! OTP-style supervisor that owns tasks and restarts them under a policy. This
 //! module is the bridge — a [`Worker`](ash_flare::Worker) that owns a
@@ -363,7 +363,7 @@ impl ash_flare::Worker for DomainWorker {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
 
-        // Release clients (pools, producers, sockets) via the Closable seam.
+        // Release clients (pools, producers, sockets) via the Closable trait.
         // Idempotent; safe if `run` already returned and nothing is in flight.
         self.close_once().await
     }

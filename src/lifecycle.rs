@@ -1,4 +1,4 @@
-//! Orderly shutdown of a [`Domain`](crate::Domain): the [`Closable`] seam and
+//! Orderly shutdown of a [`Domain`](crate::Domain): the [`Closable`] trait and
 //! the close gate.
 //!
 //! A [`Domain`](crate::Domain) is an `Arc`-based registry + executor with no
@@ -104,7 +104,7 @@ pub trait Closable: Send + Sync + 'static {
 /// can shut them down deterministically (reverse registration order).
 ///
 /// Held as `Arc<dyn Closable>` — object-safe, `Send + Sync`, cheap to clone —
-/// mirroring how every other seam in the crate is stored.
+/// mirroring how every other extension trait in the crate is stored.
 pub(crate) type ClosableHandle = Arc<dyn Closable>;
 
 /// Read the close gate. Kept tiny and `#[inline]` so the open path (the common

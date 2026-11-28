@@ -85,7 +85,7 @@ impl DataLayer for InMemoryDataLayer {
         expected: &Value,
     ) -> Result<Record> {
         // The compare and the write happen under one mutex acquisition, so no
-        // other writer can slip between them — the atomicity the seam requires.
+        // other writer can slip between them — the atomicity `update_versioned` requires.
         let mut tables = self.tables.lock().expect("data layer mutex poisoned");
         let key = value_key(id);
         let table = tables

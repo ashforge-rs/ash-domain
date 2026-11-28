@@ -247,7 +247,7 @@ impl Default for Sandbox {
     }
 }
 
-// ── Deterministic seams ──────────────────────────────────────────────────────
+// ── Deterministic clock and ids ──────────────────────────────────────────────────────
 
 /// A [`Clock`] you advance by hand, so time in a scenario is fully controlled.
 ///
@@ -709,7 +709,7 @@ impl FaultPlan {
     }
 }
 
-// ── Recorders for the built-in effect seams ──────────────────────────────────
+// ── Recorders for the built-in effect traits ──────────────────────────────────
 
 /// An [`EventHandler`] that records every [`DomainEvent`] into an [`EffectLog`]
 /// instead of acting on it — and can fail handling on demand via a
@@ -916,7 +916,7 @@ impl<L: DataLayer> DataLayer for SpyLayer<L> {
     ) -> Result<Record> {
         // A distinct op from `update`: a scenario must be able to assert that a
         // versioned resource took the *conditional* path, since silently taking
-        // the unconditional one is precisely the lost-update bug the seam exists
+        // the unconditional one is precisely the lost-update bug versioning exists
         // to prevent.
         let call = Effect::new("write")
             .with("op", "update_versioned")

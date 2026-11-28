@@ -8,12 +8,12 @@
 //! ```
 //!
 //! [`sandbox_side_effect`](sandbox_side_effect) ends at the honest limit of a
-//! store with no transaction seam: the write *is* the commit, so a post-commit
+//! store with no transactions: the write *is* the commit, so a post-commit
 //! side effect that fails leaves a durable row nobody was told about, and
 //! "at-least-once delivery is yours (an outbox)". This example builds that
 //! outbox and holds it to the standard.
 //!
-//! The seam is [`EventStager::stage`]: it runs **inside the still-open write
+//! The hook is [`EventStager::stage`]: it runs **inside the still-open write
 //! transaction**, so the outbox row and the row it announces commit together or
 //! not at all. [`Sandbox::transactional_context`] is what makes that path
 //! reachable — a plain [`Sandbox::context`] declines transactions, and the
@@ -33,7 +33,7 @@
 //!   floor (the process died between commit and publish, the classic loss), then
 //!   run a relay over the outbox table and recover the event anyway.
 //!
-//! Beyond the transaction seam, this example also exercises sandbox surface the
+//! Beyond transactions, this example also exercises sandbox surface the
 //! side-effect one does not: [`ManualClock`] (the domain stamps `at` from it, so
 //! `DomainEvent::at` is asserted to the millisecond), [`Sandbox::seeded`]
 //! (reproducible ids), [`EffectLog::all`] for ordering assertions the `expect_*`
@@ -133,7 +133,7 @@ impl EventHandler for OutboxHandler {
     }
 }
 
-/// The seam that closes the gap: called *before* the commit, with the
+/// The hook that closes the gap: called *before* the commit, with the
 /// transaction's own [`DataLayer`] view. An `Err` here rolls the write back, so
 /// there is never a row standing with no event to announce it. Registering a
 /// stager is also what lets the domain refuse, loudly, to run against a store

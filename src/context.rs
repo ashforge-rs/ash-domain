@@ -363,7 +363,7 @@ impl std::fmt::Debug for DomainContext {
 /// asks for the piece it needs ([`ctx.extract::<Cache>()`](Context::extract))
 /// without knowing the shape of the whole backend.
 ///
-/// It is the composition seam that keeps `B` from having to be monolithic: your
+/// It is the composition point that keeps `B` from having to be monolithic: your
 /// backend is one `AppState` struct, you implement `FromRef<AppState>` for each
 /// utility it holds (cheap `.clone()`s of `Arc`-shared handles), and both the
 /// CRUD [`Store`] and your own code pull what they need out of the same value.
@@ -446,7 +446,7 @@ pub trait Store: Send + Sync {
     /// which is a consumer concern.
     ///
     /// The default declines, so every existing backend is unaffected. Override it
-    /// to opt a store into transactional writes. See `docs/transaction-seam.md`.
+    /// to opt a store into transactional writes. See `docs/transactions.md`.
     async fn begin(&self) -> Result<Option<Box<dyn crate::datalayer::Transaction>>> {
         Ok(None)
     }
@@ -531,7 +531,7 @@ impl<B> Context<B> {
     ///
     /// The actor is an opaque [`Record`] — **the core defines no identity type**
     /// (no `User`, session, token, or credential). It only carries whatever
-    /// record you set here to the [`Policy`](crate::Policy) seam. That is the
+    /// record you set here to the [`Policy`](crate::Policy) trait. That is the
     /// whole authentication contract: an auth library (an `ash-auth`) is a
     /// *consumer-side* concern that verifies credentials however it likes — its
     /// own tables, its own hashing, its own token format — and then calls
@@ -585,7 +585,7 @@ impl<B> Context<B> {
     /// tenant predicate the domain would otherwise fold into a
     /// [`read`](crate::Domain::run) of a tenant-scoped resource.
     ///
-    /// This is the deliberate, auditable seam for a global/admin read — the *only*
+    /// This is the deliberate, auditable switch for a global/admin read — the *only*
     /// sanctioned way past tenant scoping, so such a read is a visible call at the
     /// site rather than a raw query smuggled around the guard. Its contract is
     /// narrow on purpose:

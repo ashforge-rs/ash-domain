@@ -21,7 +21,7 @@
 //!   only ships *committed* completions: no false shipment for a write that
 //!   never landed.
 //! - **FAULT(ship)** — the write commits, then the shipment client is down. The
-//!   dual hazard: with no transaction seam the write *is* the commit, so the
+//!   dual hazard: with no transactions the write *is* the commit, so the
 //!   caller gets `Err` on a row that **stands committed**. Nothing is silently
 //!   dropped — but at-least-once delivery is on you (an outbox). This is the
 //!   contract you reason from, so the example makes it observable.
@@ -202,7 +202,7 @@ async fn main() -> Result<()> {
 
     // ── FAULT(ship): the write commits, then the shipment client is down ──
     // The hard half of "bulletproof". The completion is durable *before* the
-    // side effect runs, and this store has no transaction seam — so the domain
+    // side effect runs, and this store has no transactions — so the domain
     // cannot roll it back. We drive create/complete by hand (not the helper),
     // because the whole point is the partial failure the success path can't show.
     let sb = Sandbox::new();
@@ -234,7 +234,7 @@ async fn main() -> Result<()> {
 
     // The shipment was attempted and faulted — recorded, not silently dropped…
     expect_one!(sb.effects, "shipment.requested", outcome: "fault")?;
-    // …the completion write itself succeeded — with no transaction seam the write
+    // …the completion write itself succeeded — with no transactions the write
     // *is* the commit, so there is nothing to roll back…
     expect_one!(sb.effects, "write", op: "update", outcome: "ok")?;
     // …the post-commit event was never emitted (`after_action` failed first), so

@@ -1234,7 +1234,7 @@ async fn create_enforces_required_and_non_empty() {
 
 #[tokio::test]
 async fn registered_validation_runs_and_reports_the_field() {
-    // The seam contract: a registered `Validation` rejects bad input with the
+    // The contract: a registered `Validation` rejects bad input with the
     // typed `field`, and admits good input — proving it runs at the right slot
     // (authorized writes only; see `unauthorized_caller_never_learns_...`).
     let d = person_domain();
@@ -2157,7 +2157,7 @@ async fn resource_names_lists_the_registry_sorted() {
     assert!(d.resource("note").is_some());
 }
 
-// ── metrics seam ──────────────────────────────────────────────────────────
+// ── metrics ──────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn metrics_records_one_sample_per_action_with_outcome() {
@@ -3187,9 +3187,9 @@ async fn attribute_visibility_unchanged_by_affirmative_semantics() {
     assert_eq!(out.report.redacted_attributes(), vec!["name"]);
 }
 
-// ── transaction seam ──────────────────────────────────────────────────────
+// ── transactions ──────────────────────────────────────────────────────
 //
-// A minimal transactional store for exercising the seam: `begin` hands back a
+// A minimal transactional store for exercising transactions: `begin` hands back a
 // handle holding a *deep copy* of the committed tables. Writes land in the
 // copy; `commit` swaps it back into the shared store, `rollback` drops it.
 
@@ -3407,8 +3407,8 @@ async fn transactional_success_commits() {
 #[tokio::test]
 async fn transactional_event_failure_still_commits() {
     // The narrowed contract: events fire *after* commit, so a handler failure
-    // returns Err to the caller but the row IS committed — even with the txn
-    // seam (rolling back a durable write for a webhook failure would be worse).
+    // returns Err to the caller but the row IS committed — even with a
+    // transaction (rolling back a durable write for a webhook failure would be worse).
     let store = TxStore::new();
     let d = Domain::new(
         DomainConfig {
@@ -3480,7 +3480,7 @@ async fn non_transactional_store_is_unaffected() {
         .create_as::<Widget>(&mut ctx, "create", Record::from_iter([("name", "w")]))
         .await;
     assert!(matches!(err, Err(Error::Invalid { .. })), "got {err:?}");
-    // No transaction seam → the row stands despite the after_action failure.
+    // No transactions → the row stands despite the after_action failure.
     let rows = d
         .read_as::<Widget>(&ctx, "read", Query::new("widget"))
         .await
@@ -4384,7 +4384,7 @@ async fn staging_without_a_transaction_is_refused_not_skipped() {
 
 #[tokio::test]
 async fn a_handler_that_does_not_stage_is_unaffected() {
-    // The seam is opt-in: an ordinary handler keeps the post-commit contract and
+    // Staging is opt-in: an ordinary handler keeps the post-commit contract and
     // runs happily against a non-transactional store.
     let events = Arc::new(RecordingHandler::default());
     let d = Domain::new(
@@ -4412,7 +4412,7 @@ async fn a_handler_that_does_not_stage_is_unaffected() {
 #[tokio::test]
 async fn a_transactional_store_passes_the_conformance_check() {
     // The transaction checks are only meaningful against a store that offers
-    // one; run them against the test store the seam's own tests use, so the kit
+    // one; run them against the test store the transaction tests use, so the kit
     // is known to be satisfiable and not just satisfiable-by-declining.
     use crate::datalayer::conformance::Conformance;
 
@@ -4854,7 +4854,7 @@ async fn an_offset_page_is_authorized_and_redacted_like_any_read() {
 // ── optimistic concurrency ───────────────────────────────────────────────
 
 /// A resource that opts into lost-update protection by naming its version
-/// attribute — the seam `Resource::version_attribute` exposes.
+/// attribute — the hook `Resource::version_attribute` exposes.
 struct Acct;
 impl Resource for Acct {
     const NAME: &'static str = "acct";

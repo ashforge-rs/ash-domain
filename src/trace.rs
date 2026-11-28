@@ -1,6 +1,6 @@
 //! Execution-trace instrumentation for the executor.
 //!
-//! This module is the seam between the pipeline in [`domain`](crate::domain) and
+//! This module is the bridge between the pipeline in [`domain`](crate::domain) and
 //! the `tracing` ecosystem. It exists so the executor can be instrumented once,
 //! at clean call sites, while emission stays **doubly opt-out**:
 //!

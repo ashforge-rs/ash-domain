@@ -338,7 +338,7 @@ impl<K: Into<String>, V: Into<Value>> FromIterator<(K, V)> for Record {
 
 /// Build a typed value from a [`Record`].
 ///
-/// This is the seam that lets a [`Domain`](crate::Domain) action hand back the
+/// This is the trait that lets a [`Domain`](crate::Domain) action hand back the
 /// consumer's own struct instead of a raw [`Record`]. `#[derive(Resource)]`
 /// generates it field by field (via [`FromValue`]); the identity impl on
 /// [`Record`] itself is what a resource keeps when it opts out of typing (its

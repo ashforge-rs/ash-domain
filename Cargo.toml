@@ -17,8 +17,8 @@ categories = ["asynchronous", "data-structures", "rust-patterns"]
 default = ["derive"]
 derive = ["dep:ash-domain-macros"]
 # --- shipped extensions & the HLC clock (each opt-in) ---------------------
-# The core is an executor over seams; the `ash-*` crates below are *consumers*
-# of those seams that this crate happens to ship. Each is behind its own
+# The core is an executor over traits; the `ash-*` crates below are *consumers*
+# of those traits that this crate happens to ship. Each is behind its own
 # feature and **off by default**, so a default build links no `ash-*` code and
 # the dependency graph never mandates an extension you do not use.
 # `fsm` — the ash-fsm state-machine guard (`extension::fsm`).
@@ -29,7 +29,7 @@ audit = ["dep:ash-log"]
 # `lock` — the ash-lock single-writer extension (`extension::lock`) and the
 # `ash_lock::Error -> Error::Contention` conversion.
 lock = ["dep:ash-lock"]
-# `hlc` — the ash-time Hybrid Logical Clock behind the `Clock` seam
+# `hlc` — the ash-time Hybrid Logical Clock behind the `Clock` trait
 # (`AshTimeClock`). Without it, `SystemClock` is the shipped clock.
 hlc = ["dep:ash-time"]
 # Every shipped extension at once — a convenience, not a dependency.
@@ -83,7 +83,7 @@ ash-domain-macros = { version = "0.1", path = "ash-domain-macros", optional = tr
 # ash-fsm powers the state-machine extension (guarded, validated transitions),
 # behind the `fsm` feature. Optional — a default build does not link it.
 ash-fsm = { version = "0.1", optional = true }
-# ash-time provides the Hybrid Logical Clock behind the `Clock` seam, behind the
+# ash-time provides the Hybrid Logical Clock behind the `Clock` trait, behind the
 # `hlc` feature. ash-fsm depends on `ash-time = "1"` too, so the graph resolves
 # to one shared copy. Optional — a default build has `SystemClock` and no ash-time.
 ash-time = { version = "1", optional = true }
@@ -114,10 +114,10 @@ tokio = { version = "1", features = ["sync", "time", "rt"], optional = true }
 # Doc examples and the integration tests drive the async API on a real runtime
 # (the doc examples double as smoke tests).
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
-# Integration tests implement the async trait seams (changes, preparations,
+# Integration tests implement the async traits (changes, preparations,
 # generic handlers, policies) directly.
 async-trait = "0.1"
-# The `todo_sqlite` example implements the `DataLayer` seam over a real SQLite
+# The `todo_sqlite` example implements the `DataLayer` trait over a real SQLite
 # database. Bundled driver, no system libsqlite3 needed.
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros"] }
 

@@ -193,8 +193,8 @@ impl Conformance {
     /// What a store that *does* offer one must uphold:
     ///
     /// * a committed write is visible through the bare layer afterwards;
-    /// * a rolled-back write is not — this is the guarantee the whole seam
-    ///   exists for, and the one the domain relies on to undo a write whose
+    /// * a rolled-back write is not — this is the guarantee transactions
+    ///   exist for, and the one the domain relies on to undo a write whose
     ///   `after_action` or event staging failed;
     /// * an uncommitted write is not visible through the bare layer, since a
     ///   write that is already durable cannot be rolled back.
@@ -548,7 +548,7 @@ impl Conformance {
             )),
             Ok(row) => Err(format!(
                 "a stale-version update was applied instead of refused: {row:?} — this is the \
-                 lost update the seam exists to prevent"
+                 lost update versioning exists to prevent"
             )),
         };
         report.record("refuses-a-stale-conditional-write", result);

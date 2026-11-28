@@ -1,7 +1,7 @@
-//! The [`IdGenerator`] seam — how a primary key is minted when an action's
+//! The [`IdGenerator`] trait — how a primary key is minted when an action's
 //! input omits one.
 //!
-//! ID generation is injectable, exactly like the [`Clock`](crate::Clock) seam:
+//! ID generation is injectable, exactly like the [`Clock`](crate::Clock) trait:
 //! the [`Domain`](crate::Domain) calls its configured generator whenever a
 //! `create` supplies no primary key. The default ([`DefaultIdGenerator`]) mints
 //! a `"{resource}-{n}"` string — the core neither knows nor cares about UUIDs.

@@ -6,7 +6,7 @@
 //! [`EventHandler`]. It is a **fact**, produced whether or not anyone is
 //! listening and independent of what a consumer does with it.
 //!
-//! This is the root seam for reacting to state changes. The core produces the
+//! This is the root trait for reacting to state changes. The core produces the
 //! event and ships **no** sink of its own — no message broker, no audit store,
 //! no job runner. A consumer implements [`EventHandler`] over their own
 //! infrastructure and decides, per event, what it becomes:
@@ -24,7 +24,7 @@
 //! Delivery is **post-commit and best-effort** by default: the write already
 //! stands when a handler runs, so a crash between the two loses the event. A
 //! handler that cannot afford that implements [`EventStager::stage`] instead —
-//! the transactional-outbox seam, where the event is written *inside the write's
+//! the transactional-outbox hook, where the event is written *inside the write's
 //! own transaction* through the [`DataLayer`] handed to it, and a relay the
 //! consumer owns publishes from that table afterwards. The core gains no outbox
 //! table, no relay, and no delivery machinery: it only offers the transaction it
@@ -131,7 +131,7 @@ impl DomainEvent {
 /// # Delivery contract — best-effort, after the fact
 ///
 /// A handler runs **after the action has already committed** to storage, and the
-/// write **cannot be rolled back** (the core has no transaction seam). Handlers
+/// write **cannot be rolled back** (when the store has no transactions). Handlers
 /// are invoked in registration order; the **first** one to return `Err` stops
 /// the scan — **later handlers do not run** — and its error propagates as the
 /// action's result. So a `create`/`update`/`destroy`/`run` call can return `Err`
@@ -171,7 +171,7 @@ pub trait EventHandler: Send + Sync {
 }
 
 /// Records an event **inside the still-open write transaction**, before the
-/// commit — the transactional-outbox seam. Register one with
+/// commit — the transactional-outbox hook. Register one with
 /// [`DomainBuilder::event_stager`](crate::DomainBuilder::event_stager).
 ///
 /// This is the answer to the one atomicity gap the core otherwise leaves open:

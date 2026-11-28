@@ -13,7 +13,7 @@
 //!    [`Status`] enum: even though this example flows raw [`Record`]s (not a
 //!    derived struct), `#[derive(ValueEnum)]` still gives it a typed, closed set
 //!    of states that convert to/from a [`Value`] at the layer boundary.
-//! 2. A `SqliteDataLayer` that implements the [`DataLayer`] seam over `sqlx`.
+//! 2. A `SqliteDataLayer` that implements the [`DataLayer`] trait over `sqlx`.
 //!    Its `read` translates the query's [`Filter`] into a `WHERE` clause and
 //!    honours the sort, offset and row bound — the whole read contract. Values
 //!    are always bound as parameters and column names come from a fixed list,
@@ -80,7 +80,7 @@ impl Resource for Todo {
     }
 }
 
-// ── the seam: a DataLayer over SQLite ────────────────────────────────────────
+// ── the storage: a DataLayer over SQLite ────────────────────────────────────────
 
 /// A [`DataLayer`] that stores todos in a single SQLite table.
 struct SqliteDataLayer {
@@ -391,7 +391,7 @@ async fn main() -> Result<()> {
 
     // ── make a todo ──────────────────────────────────────────────────────────
     // This example flows raw `Record`s (rather than a derived struct) to keep the
-    // spotlight on the `DataLayer` seam; the ergonomic verbs still apply. The
+    // spotlight on the `DataLayer` trait; the ergonomic verbs still apply. The
     // status is set as a typed `Status` — `Value::from(status)` is its wire form.
     let new_todo = record! { owner: "alice", message: "buy milk", status: Status::InProgress };
 

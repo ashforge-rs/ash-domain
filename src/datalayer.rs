@@ -1,4 +1,4 @@
-//! Persistence: the [`DataLayer`] seam.
+//! Persistence: the [`DataLayer`] trait.
 //!
 //! A resource is backed by a `DataLayer`, which knows how to create, read,
 //! update, and destroy [`Record`]s. It is the primary extension point: the core
@@ -59,7 +59,7 @@ pub mod memory;
 /// can compute something in storage (a SQL `COUNT`) overrides the hook; a layer
 /// that can't leaves the default, and the [`Domain`](crate::Domain) falls back to
 /// its own reference computation. No layer is *required* to implement them, so
-/// the seam adds capability without adding obligation.
+/// the trait adds capability without adding obligation.
 #[async_trait]
 pub trait DataLayer: Send + Sync {
     /// Insert a new record for `resource`. `pk` is the primary-key attribute
@@ -185,7 +185,7 @@ pub trait DataLayer: Send + Sync {
     }
 }
 
-/// An open **unit of work** over a [`DataLayer`] — the optional atomicity seam.
+/// An open **unit of work** over a [`DataLayer`] — optional atomicity.
 ///
 /// A `Transaction` *is* a [`DataLayer`]: inside the boundary the
 /// [`Domain`](crate::Domain) issues the **same** create/read/update/destroy calls
@@ -198,7 +198,7 @@ pub trait DataLayer: Send + Sync {
 /// non-transactional path (persist commits immediately, best-effort events). The
 /// core ships **no** transaction runtime — a real implementation wraps whatever
 /// its storage provides (a SQL `BEGIN`/`COMMIT`, a batch buffer). See
-/// `docs/transaction-seam.md`.
+/// `docs/transactions.md`.
 ///
 /// `commit`/`rollback` take `self: Box<Self>` so a spent transaction cannot be
 /// reused — the type system enforces it, the same way [`HandlerContext::complete`]
