@@ -72,9 +72,20 @@ values, so traces don't leak data.
 - **`IdGenerator`** creates a primary key when a create leaves it empty. The
   default creates UUIDv4s.
 
-Swap either on the builder (`.clock(…)`, `.id_generator(…)`). The `sandbox`
-feature provides a manual clock and seeded ids for tests that must repeat
-exactly.
+Swap either on the builder. An id generator can be a plain function from the
+resource name (and key attribute) to the id:
+
+```rust
+fn prefixed(resource: &str, _pk: &str) -> String {
+    format!("{resource}_{}", ulid::Ulid::new())
+}
+
+Domain::builder().id_generator(prefixed)
+```
+
+A closure works too, with its argument types written out
+(`|resource: &str, _pk: &str| …`). The `sandbox` feature provides a manual
+clock and seeded ids for tests that must repeat exactly.
 
 ## Shutdown
 

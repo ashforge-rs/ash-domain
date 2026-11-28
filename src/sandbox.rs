@@ -150,7 +150,7 @@ impl Sandbox {
     pub fn builder(&self) -> crate::DomainBuilder {
         crate::Domain::builder()
             .clock(self.clock.clone())
-            .id_generator(Arc::new(SeededIdGenerator::new(self.seed)))
+            .id_generator(SeededIdGenerator::new(self.seed))
             .event_handler(Arc::new(
                 RecordingHandler::new(self.effects.clone()).with_faults(self.faults.clone()),
             ))
@@ -296,8 +296,8 @@ impl Clock for ManualClock {
 /// Each key is a UUID built from a seeded PRNG (same seed ⇒ same id sequence),
 /// so a scenario reproduces the same ids given the same *order* of calls (a
 /// single-threaded run guarantees the order). Unlike
-/// [`DefaultIdGenerator`](crate::DefaultIdGenerator) (a `"{resource}-{n}"`
-/// string), it emits UUIDs, but with no OS entropy.
+/// [`DefaultIdGenerator`](crate::DefaultIdGenerator), which seeds from the
+/// operating system, it uses no entropy at all.
 pub struct SeededIdGenerator {
     rng: Mutex<u64>,
 }

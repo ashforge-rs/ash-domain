@@ -31,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (which never matches) is rejected in favour of `field.is_null()`.
   `field!(Type: name)` is a compile-checked attribute name, e.g. for sorting.
 
+- Any function `fn(resource: &str, pk: &str) -> impl Into<Value>` is an
+  `IdGenerator`, and `DomainBuilder::id_generator` takes the generator directly:
+  `.id_generator(my_ids)` (previously `.id_generator(Arc::new(MyIds))`).
+
 ### Performance
 
 - The in-memory layer answers a primary-key lookup (`get`, key-set loads)

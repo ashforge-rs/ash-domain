@@ -179,7 +179,7 @@ fn outbox_domain(sb: &Sandbox, publish: bool) -> Domain {
     });
     Domain::builder()
         .clock(sb.clock.clone())
-        .id_generator(Arc::new(SeededIdGenerator::new(0)))
+        .id_generator(SeededIdGenerator::new(0))
         .permissive()
         .register::<Order>()
         .register::<Outbox>()

@@ -5,9 +5,33 @@
 //! the [`Domain`](crate::Domain) calls its configured generator whenever a
 //! `create` supplies no primary key. The default ([`DefaultIdGenerator`]) mints
 //! a random UUID v4 string, unique across restarts and processes.
-//! Swap in your own (a UUID/ULID generator, a seeded/deterministic one for
-//! reproducible runs, snowflake ids, a database sequence, …) by setting
-//! [`DomainBuilder::id_generator`](crate::DomainBuilder::id_generator).
+//! Swap in your own (ULIDs, snowflake ids, a prefixed id per resource, a
+//! seeded one for reproducible tests, …) with
+//! [`DomainBuilder::id_generator`](crate::DomainBuilder::id_generator). A plain
+//! function is enough:
+//!
+//! ```
+//! use ash_domain::{Domain, Resource};
+//!
+//! /// `todo_1a2b…`: the resource name, then a random suffix.
+//! fn prefixed(resource: &str, _pk: &str) -> String {
+//!     format!("{resource}_{:x}", rand_suffix())
+//! }
+//! # fn rand_suffix() -> u64 { 42 }
+//!
+//! # #[derive(Resource, Default)]
+//! # struct Todo { #[attribute(primary_key)] id: String }
+//! let domain = Domain::builder()
+//!     .register::<Todo>()
+//!     .id_generator(prefixed)
+//!     .permissive()
+//!     .build();
+//! # let _ = domain;
+//! ```
+//!
+//! A closure works too, with its argument types written out:
+//! `.id_generator(|resource: &str, _pk: &str| …)`. For a generator with state
+//! of its own, implement [`IdGenerator`] on a type.
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
@@ -19,13 +43,25 @@ use crate::value::Value;
 ///
 /// Registered on a [`Domain`](crate::Domain) via
 /// [`DomainBuilder::id_generator`](crate::DomainBuilder::id_generator) (default: [`DefaultIdGenerator`]).
-/// Implement it to take full control of key generation — nothing about the core
-/// is tied to any particular id shape.
+/// Any function `fn(resource: &str, pk: &str) -> impl Into<Value>` is one; implement
+/// the trait on a type when the generator needs state of its own. Nothing about
+/// the core is tied to any particular id shape.
 pub trait IdGenerator: Send + Sync {
     /// Generate a primary-key value for a new `resource` record whose key
     /// attribute is named `pk`. Called only when the input did not supply the
     /// key, so the returned value should be unique for the resource.
     fn next_id(&self, resource: &str, pk: &str) -> Value;
+}
+
+/// A function `(resource, pk) -> id` is an id generator.
+impl<F, V> IdGenerator for F
+where
+    F: Fn(&str, &str) -> V + Send + Sync,
+    V: Into<Value>,
+{
+    fn next_id(&self, resource: &str, pk: &str) -> Value {
+        self(resource, pk).into()
+    }
 }
 
 /// The default generator: a random [UUID v4] string such as

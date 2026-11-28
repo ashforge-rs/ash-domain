@@ -206,10 +206,12 @@ impl DomainBuilder {
         self
     }
 
-    /// Set the [`IdGenerator`] that mints a primary key when a `create` omits one
-    /// (default: [`DefaultIdGenerator`]).
-    pub fn id_generator(mut self, id_generator: Arc<dyn IdGenerator>) -> Self {
-        self.config.id_generator = id_generator;
+    /// Set how a primary key is generated when a `create` omits one (default:
+    /// [`DefaultIdGenerator`], random UUID v4 strings). Pass a function
+    /// `fn(resource: &str, pk: &str) -> impl Into<Value>`, or any
+    /// [`IdGenerator`]; see [`crate::id`] for an example.
+    pub fn id_generator(mut self, id_generator: impl IdGenerator + 'static) -> Self {
+        self.config.id_generator = Arc::new(id_generator);
         self
     }
 
