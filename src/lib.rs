@@ -216,9 +216,9 @@ pub use id::{DefaultIdGenerator, IdGenerator};
 pub use lifecycle::Closable;
 pub use metrics::{MetricSample, Metrics, Outcome};
 pub use policy::{
-    Admit, AllowAll, AuthorizedOne, AuthorizedRead, ClientPolicy, Decision, Deny, Explanation,
-    Policy, PolicyCheck, PolicyClient, PolicyLevel, PolicyNode, PolicyRequest, PolicySet,
-    PolicyVote, ReadReport, Redaction, Scope, ScopedPolicy, Target, policy_lambda,
+    Admit, AuthorizedOne, AuthorizedRead, Decision, Deny, Explanation, Policy, PolicyCheck,
+    PolicyLevel, PolicyNode, PolicyRequest, PolicySet, PolicyVote, ReadReport, Redaction, Scope,
+    ScopedPolicy, Target, policy_lambda,
 };
 pub use publish::{Job, JobQueue, Notification, Publisher};
 pub use query::{Cursor, Filter, Query, SortDirection, SortKey};

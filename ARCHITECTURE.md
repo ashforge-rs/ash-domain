@@ -216,15 +216,13 @@ write is actually refused.
 
 **Redaction declares itself.** Attribute redaction consults every matching policy
 once **per row per attribute**, so at the default `max_rows` ceiling one read can
-make tens of thousands of policy calls. `Policy::redacts()` lets a policy say it
-never votes on field visibility (it leaves `authorize_attribute_read` at the
-default), and the domain then skips it — both in the set-level "is this pass
-needed at all" check and inside the per-attribute scan, so a set mixing both kinds
-only pays for the policies that actually redact. It defaults to **`true`**, the
-fail-safe direction: a policy that says nothing is still consulted, so the flag
-can only ever remove work a policy explicitly disclaimed. It governs the read side
-only — field *writes* are gated regardless, because a forbidden write fails the
-whole action and is never skipped for performance.
+make tens of thousands of policy calls. `Policy::votes_on(check)` lets a policy
+say which checks it votes on — `Admit`, for example, votes on operations only —
+and the domain then skips it, both in the set-level "is this pass needed at all"
+check and inside the per-attribute scan, so a set mixing both kinds only pays for
+the policies that actually redact. It defaults to **`true`** for every check, the
+fail-safe direction: a policy that says nothing is still consulted, so it can only
+ever remove work a policy explicitly disclaimed.
 
 ### Typed queries — `read`, reached through `domain.query`
 
@@ -232,7 +230,7 @@ The param-bag read above returns rows of the resource being read. Sometimes you
 want a read whose **result is a custom shape** — a projection, a join, a rolled-up
 aggregation that isn't any one stored resource. That is what `domain.query` is
 for. It is **not a new path**: it is the ordinary `Read` — same
-`authorize_read` gate, same attribute redaction into a `ReadReport` — entered
+read operation gate, same attribute redaction into a `ReadReport` — entered
 through a different method so it can return a **user-declared aggregation
 resource** instead of the base resource's rows.
 
@@ -341,7 +339,7 @@ flowchart TB
   subgraph seams["Seam layer — object-safe traits"]
     direction LR
     DLT["DataLayer"]
-    PC["PolicyClient"]
+    PC["Policy"]
     EXT["Extension"]
     EH["EventHandler"]
     CLK["Clock · IdGenerator"]
@@ -416,7 +414,7 @@ flowchart TB
   subgraph rpath["Read path — Domain::read (builder) · read · read_loaded"]
     direction TB
     R1["bind params → read<br/>Preparations · tenant scope"]
-    R2["PolicySet.authorize_read<br/>(default-deny)"]
+    R2["policy check: Operation (read)<br/>(default-deny)"]
     R3["Extensions.before_read"]
     R4[("DataLayer<br/>read<br/>(interprets the param bag)")]
     R5["Extensions.after_read<br/>attribute redaction → ReadReport"]
@@ -438,7 +436,7 @@ flowchart TB
   CALL --> G1
 
   G3 -. "client::&lt;T&gt;()" .-> DC
-  W2 -. "any authorize may delegate to<br/>PolicyClient (OPA · Cedar · REST)<br/>backend failure → Error::PolicyError" .-> POLC["PolicyClient"]
+  W2 -. "a Policy may call out to<br/>OPA · Cedar · REST<br/>backend failure → Error::PolicyError" .-> POLC["external policy engine"]
   W7 -. "consumer projects" .-> NOTIFY["Notification · Publisher · JobQueue"]
 
   classDef core fill:#c65d3b,stroke:#8f3f26,color:#fff;
@@ -511,7 +509,7 @@ Notes on the paths:
   (`NotApplicable`), so registering a field-redaction policy never widens the
   operation gate — adding a policy can only narrow access, never open it. An
   empty `PolicySet` denies everything; to admit operations, register a policy
-  that affirmatively allows (`Admit` / `AllowAll`, or your own), or state
+  that affirmatively allows (`Admit`, or your own), or state
   `PolicySet::permissive()` to run open. (Attribute *visibility* within an
   authorized read is the documented exception: fields are visible unless a
   policy forbids them, since default-denying un-policied fields would redact
@@ -556,7 +554,7 @@ Notes on the paths:
   honour `__ash_in` for relationship loading to work. Relationship-scoped filters
   (`__ash_relates`) are resolved into a key-set by the executor before the layer
   runs, reading the related keys through the abstract data layer.
-- **Any authorize step** (`W2`, `R2`, `G1`) may be backed by a `PolicyClient`;
+- **Any authorize step** (`W2`, `R2`, `G1`) may be backed by an external engine behind a `Policy`;
   a backend failure fails closed as `Error::PolicyError`, distinct from a
   deliberate `Error::Forbidden`.
 - **The registry is validated at `Domain::new`** (`try_new` for the fallible

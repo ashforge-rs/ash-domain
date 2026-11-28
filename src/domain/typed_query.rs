@@ -26,7 +26,7 @@ impl Domain {
     /// flow is *authorize → run the query → redact*:
     ///
     /// 1. the result resource's operation-level
-    ///    [`authorize_read`](crate::Policy::authorize_read) must admit under
+    ///    read [operation check](crate::PolicyCheck::Operation) must admit under
     ///    default-deny (a denial is [`Error::Forbidden`], never surfacing the
     ///    rows), authorized under [`TypedQuery::action`](crate::query_type::TypedQuery::action)
     ///    or, by default, the resource's first declared read action;

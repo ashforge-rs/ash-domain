@@ -13,15 +13,21 @@
 //! with [`PolicySet::permissive`]. See [`PolicySet`] for the precise combining
 //! rule, including how attribute visibility differs.
 //!
-//! # The two questions a policy answers
+//! # What a policy is asked
 //!
-//! 1. **Operations** — may this actor run this write/read *action* at all?
-//!    Writes are judged from their [`Changeset`] ([`Policy::authorize`]); reads
-//!    from the prepared [`Query`] ([`Policy::authorize_read`]).
-//! 2. **Attribute reads** — may this actor *see* this attribute on a returned
-//!    row? ([`Policy::authorize_attribute_read`]) A forbidden attribute is
-//!    redacted to [`Value::Null`](crate::Value) in the result and reported back to the caller
-//!    (see [`AuthorizedRead`]); the read itself still succeeds.
+//! A [`Policy`] has one method, [`authorize`](Policy::authorize), called with a
+//! [`PolicyRequest`]. Its [`check`](PolicyRequest::check) says which question
+//! is being asked:
+//!
+//! 1. [`Operation`](PolicyCheck::Operation) — may this actor run this action at
+//!    all? The request carries the operation ([`kind`](PolicyRequest::kind)),
+//!    and the changeset (writes) or the prepared query (reads).
+//! 2. [`AttributeRead`](PolicyCheck::AttributeRead) — may the actor *see* this
+//!    attribute on a returned row? A forbidden attribute is redacted to
+//!    [`Value::Null`](crate::Value) and reported back to the caller (see
+//!    [`AuthorizedRead`]); the read itself still succeeds.
+//! 3. [`AttributeWrite`](PolicyCheck::AttributeWrite) — may the actor *set*
+//!    this attribute? A forbidden attribute fails the whole write.
 //!
 //! # Scoping — where a policy applies
 //!
@@ -36,17 +42,14 @@
 //! therefore constrains only what it opts into, and stacking a broad domain rule
 //! with a narrow attribute rule composes safely.
 //!
-//! # Bring your own authorization backend
+//! # External authorization engines
 //!
-//! A [`Policy`] can be hand-written, but the intended path for an **external
-//! engine** (OPA, Cedar, Oso, a REST/gRPC "policy service") is the
-//! [`PolicyClient`] seam: implement its one [`authorize`](PolicyClient::authorize)
-//! method over a uniform [`PolicyRequest`], then wrap the client in
-//! [`ClientPolicy`] and register it like any other policy. When the backend
-//! can't answer — a network failure, a timeout — the client returns
-//! [`Decision::Error`], and the domain aborts the action **fail-closed** with
-//! the distinct [`Error::PolicyError`](crate::Error::PolicyError) (never a silent
-//! allow, and distinguishable from a deliberate deny).
+//! OPA, Cedar, Oso or a REST/gRPC policy service is just a [`Policy`]:
+//! translate the [`PolicyRequest`] into the engine's input inside
+//! `authorize`. When the backend can't answer — a network failure, a timeout —
+//! return [`Decision::Error`], and the domain aborts the action **fail-closed**
+//! with the distinct [`Error::PolicyError`](crate::Error::PolicyError) (never a
+//! silent allow, and distinguishable from a deliberate deny).
 //!
 //! The actor a policy inspects is an opaque [`Record`] set via
 //! [`Context::set_actor`](crate::Context::set_actor). The core defines no
@@ -59,7 +62,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::action::Changeset;
+use crate::action::{ActionKind, Changeset};
 use crate::query::Query;
 use crate::value::Record;
 
@@ -82,7 +85,7 @@ use crate::value::Record;
 ///   `Forbid` denies the operation regardless of affirmative votes
 ///   (deny-overrides).
 /// - [`Error`](Decision::Error) — the policy *could not decide*, typically
-///   because a custom [`PolicyClient`] backend (OPA, Cedar, a REST/gRPC service)
+///   because an external backend (OPA, Cedar, a REST/gRPC service)
 ///   failed or timed out. It is **fail-closed**: the domain turns it into
 ///   [`Error::PolicyError`](crate::Error::PolicyError) and aborts the action, so
 ///   a broken authorization backend never silently allows, and is
@@ -146,7 +149,8 @@ pub enum Scope {
         action: String,
     },
     /// Applies to reads of one attribute of one resource. Attribute scopes are
-    /// consulted **only** for [`authorize_attribute_read`](Policy::authorize_attribute_read),
+    /// consulted **only** for attribute checks
+    /// ([`AttributeRead`](PolicyCheck::AttributeRead) / [`AttributeWrite`](PolicyCheck::AttributeWrite)),
     /// never for operation checks. The name may also be a declared aggregate or
     /// computed field, whose derived output is gated the same way.
     Attribute {
@@ -205,387 +209,227 @@ impl Scope {
     }
 }
 
-/// Decides whether an action — or the visibility of one attribute — may proceed.
+/// Decides whether an operation — or access to one attribute — may proceed.
 ///
-/// Every method defaults to [`Decision::NotApplicable`] — *no opinion* — so a
-/// policy overrides only what it cares about, and overriding one method never
-/// silently affects another. A read-only visibility policy implements just
-/// [`authorize_attribute_read`](Policy::authorize_attribute_read) and leaves
-/// operations at `NotApplicable`; an operation-gating policy implements
-/// [`authorize`](Policy::authorize) and/or [`authorize_read`](Policy::authorize_read).
+/// A policy has **one** method, [`authorize`](Policy::authorize), called with a
+/// [`PolicyRequest`] that says what is being asked: which [`check`](PolicyRequest::check)
+/// (an operation, an attribute read, an attribute write), which
+/// [operation](PolicyRequest::kind), on which resource and action, by which
+/// actor. Return [`Decision::NotApplicable`] for anything the policy has no
+/// opinion on.
+///
+/// ```
+/// use ash_domain::{ActionKind, Decision, Policy, PolicyCheck, PolicyRequest};
+///
+/// /// Anyone may read and create; only the owner may update or destroy.
+/// struct OwnerWrites;
+///
+/// #[async_trait::async_trait]
+/// impl Policy for OwnerWrites {
+///     async fn authorize(&self, req: &PolicyRequest<'_>) -> Decision {
+///         if req.check != PolicyCheck::Operation {
+///             return Decision::NotApplicable;
+///         }
+///         match req.kind {
+///             ActionKind::Read | ActionKind::Create => Decision::Allow,
+///             _ => {
+///                 let actor = req.actor.and_then(|a| a.get("id"));
+///                 let owner = req.original().and_then(|row| row.get("owner_id"));
+///                 match (actor, owner) {
+///                     (Some(a), Some(o)) if a == o => Decision::Allow,
+///                     _ => Decision::Forbid("only the owner may change this".into()),
+///                 }
+///             }
+///         }
+///     }
+/// }
+/// ```
+///
+/// For a rule with no IO, [`policy_lambda`] builds a policy from a closure.
 ///
 /// # `Allow` vs `NotApplicable`
 ///
 /// For **operations**, the distinction is load-bearing under default-deny: to
-/// admit an operation a policy must return an affirmative [`Decision::Allow`];
-/// returning `NotApplicable` (or not overriding the method) leaves the operation
-/// unadmitted. So a policy that means "these are allowed to write" must *say so*
-/// with `Allow` — matching the scope is not consent. See [`PolicySet`] for the
+/// admit an operation some policy must return an affirmative
+/// [`Decision::Allow`]. A policy that only abstains leaves the operation
+/// unadmitted — matching the scope is not consent. See [`PolicySet`] for the
 /// full combining rule.
 ///
-/// For **attribute reads** the two are equivalent: a field is visible unless a
-/// policy `Forbid`s it, so both `Allow` and `NotApplicable` leave it visible.
-/// (Default-denying un-policied fields would redact primary keys and break every
-/// read — the operation gate is the fail-closed line; field policies narrow
-/// within an already-authorized read.)
+/// For **attribute** checks the two are equivalent: a field is readable and
+/// writable unless a policy `Forbid`s it.
+///
+/// # External engines
+///
+/// OPA, Cedar, Oso or a REST/gRPC policy service plug in the same way:
+/// implement `authorize` by translating the request into the engine's input,
+/// and map allow → [`Allow`](Decision::Allow), deny →
+/// [`Forbid`](Decision::Forbid), and unreachable / timeout / malformed response
+/// → [`Decision::Error`]. The domain turns `Error` into
+/// [`Error::PolicyError`](crate::Error::PolicyError) and fails closed — never a
+/// silent allow, and distinguishable from a deliberate deny.
 #[async_trait]
 pub trait Policy: Send + Sync {
-    /// Vote on the write action described by `changeset`: [`Decision::Allow`] to
-    /// affirmatively permit it, [`Decision::Forbid`] to veto, or the default
-    /// [`Decision::NotApplicable`] to abstain.
-    async fn authorize(&self, changeset: &Changeset) -> Decision {
-        let _ = changeset;
-        Decision::NotApplicable
-    }
+    /// Vote on `request`: [`Decision::Allow`] to affirmatively permit,
+    /// [`Decision::Forbid`] to veto, [`Decision::NotApplicable`] to abstain, or
+    /// [`Decision::Error`] if the decision could not be made.
+    async fn authorize(&self, request: &PolicyRequest<'_>) -> Decision;
 
-    /// Vote on a read of `resource` via `action`, given the final `query` and the
-    /// acting principal: [`Decision::Allow`] to permit, [`Decision::Forbid`] to
-    /// veto, or the default [`Decision::NotApplicable`] to abstain.
-    async fn authorize_read(
-        &self,
-        resource: &str,
-        action: &str,
-        query: &Query,
-        actor: Option<&Record>,
-    ) -> Decision {
-        let _ = (resource, action, query, actor);
-        Decision::NotApplicable
-    }
-
-    /// Whether this policy ever votes on **field visibility** — i.e. whether it
-    /// overrides [`authorize_attribute_read`](Policy::authorize_attribute_read).
+    /// Whether this policy ever votes on `check`. Defaults to `true`.
     ///
-    /// The redaction pass consults every matching policy once **per row per
-    /// attribute**, so at the default `max_rows` ceiling a single read can make
-    /// tens of thousands of calls. A policy that only gates operations answers
-    /// `NotApplicable` to every one of them; declaring `false` here lets the
-    /// domain skip it entirely instead of awaiting that answer.
-    ///
-    /// **Defaults to `true`** — the fail-safe direction. An existing policy that
-    /// does not know about this method keeps being consulted, so overriding it
-    /// can only ever remove work a policy said it does not do. Return `false`
-    /// only if this policy genuinely leaves `authorize_attribute_read` at its
-    /// default; returning `false` while implementing it would silently disable
-    /// your own redaction.
-    ///
-    /// This governs the **read** side only. Field *writes* are gated by
-    /// [`authorize_attribute_write`](Policy::authorize_attribute_write), which is
-    /// consulted regardless of what this returns — a forbidden write fails the
-    /// whole action, so it is never skipped on a performance argument.
-    fn redacts(&self) -> bool {
+    /// Purely an optimization: attribute checks run **once per row per
+    /// attribute**, so a policy that only gates operations can return `false`
+    /// for [`PolicyCheck::AttributeRead`] / [`PolicyCheck::AttributeWrite`] and
+    /// the domain skips it instead of awaiting a `NotApplicable` thousands of
+    /// times. Returning `false` for a check the policy does vote on disables
+    /// that vote.
+    fn votes_on(&self, check: PolicyCheck) -> bool {
+        let _ = check;
         true
-    }
-
-    /// Judge the acting principal *seeing* `attribute` on a returned `record` of
-    /// `resource`. A [`Decision::Forbid`] redacts that attribute to
-    /// [`Value::Null`](crate::Value) in the result rather than failing the read;
-    /// [`Decision::Allow`] and the default [`Decision::NotApplicable`] both leave
-    /// it visible (fields are visible unless forbidden).
-    ///
-    /// `record` is the full row as read from the layer, so a policy can decide
-    /// per-row (e.g. hide `salary` unless the actor owns the row).
-    async fn authorize_attribute_read(
-        &self,
-        resource: &str,
-        action: &str,
-        attribute: &str,
-        record: &Record,
-        actor: Option<&Record>,
-    ) -> Decision {
-        let _ = (resource, action, attribute, record, actor);
-        Decision::NotApplicable
-    }
-
-    /// Judge whether the acting principal may **set** `attribute` in the write
-    /// described by `changeset`. Consulted once per attribute the *caller supplied*
-    /// (the changeset's input params), after the operation-level
-    /// [`authorize`](Policy::authorize) has admitted the write and before it
-    /// persists.
-    ///
-    /// This is the write-side mirror of
-    /// [`authorize_attribute_read`](Policy::authorize_attribute_read), but its
-    /// veto is **stricter**: a read redacts a forbidden field to
-    /// [`Value::Null`](crate::Value) and still returns the row, whereas a forbidden
-    /// *write* cannot be silently dropped — a [`Decision::Forbid`] here **fails the
-    /// whole write** with [`Error::Forbidden`](crate::Error::Forbidden). Like the
-    /// read side, the field is **writable unless forbidden**: both
-    /// [`Decision::Allow`] and the default [`Decision::NotApplicable`] permit it
-    /// (a [`Decision::Error`] fails the write closed). Field-write policies narrow
-    /// within an already-authorized write; they never widen it.
-    async fn authorize_attribute_write(
-        &self,
-        resource: &str,
-        action: &str,
-        attribute: &str,
-        changeset: &Changeset,
-        actor: Option<&Record>,
-    ) -> Decision {
-        let _ = (resource, action, attribute, changeset, actor);
-        Decision::NotApplicable
     }
 }
 
-/// What a [`PolicyClient`] is being asked to authorize. A single, uniform shape
-/// for all four checks so an external backend implements **one** method and
-/// translates **one** request type into its own query (OPA input, Cedar entity
-/// set, a REST body, …).
+/// What a [`Policy`] is asked to authorize.
 ///
-/// [`kind`](PolicyRequest::kind) says which check this is; [`attribute`](PolicyRequest::attribute)
-/// is set only for [`PolicyCheck::AttributeRead`]; [`record`](PolicyRequest::record)
-/// carries the changeset data on a write or the row under inspection on a field
-/// read.
-#[derive(Clone, Debug)]
+/// One shape for every check. Which optional fields are set depends on the
+/// check and the operation:
+///
+/// | `check`          | `kind`              | `changeset` | `query` | `record`          | `attribute` |
+/// |------------------|---------------------|-------------|---------|-------------------|-------------|
+/// | `Operation`      | `Read`              | —           | ✓       | —                 | —           |
+/// | `Operation`      | a write / `Generic` | ✓           | —       | the staged data   | —           |
+/// | `AttributeRead`  | `Read`              | —           | —       | the returned row  | ✓           |
+/// | `AttributeWrite` | a write             | ✓           | —       | the staged data   | ✓           |
+#[derive(Clone, Copy, Debug)]
 pub struct PolicyRequest<'a> {
-    /// Which of the four checks this is.
-    pub kind: PolicyCheck,
+    /// Which question this is.
+    pub check: PolicyCheck,
+    /// The operation the action performs.
+    pub kind: ActionKind,
     /// The resource being acted on.
     pub resource: &'a str,
     /// The action name.
     pub action: &'a str,
-    /// The attribute under inspection, for [`PolicyCheck::AttributeRead`] only.
+    /// The attribute being read or written, for attribute checks only.
     pub attribute: Option<&'a str>,
     /// The acting principal (see [`Context::actor`](crate::Context::actor)).
     pub actor: Option<&'a Record>,
-    /// The relevant record: a write's changeset data, or the row being read for
-    /// a field check. `None` for an operation-level read.
+    /// The relevant record: the write's staged data, or the row whose attribute
+    /// is being read.
     pub record: Option<&'a Record>,
-    /// The prepared query, for [`PolicyCheck::Read`] only.
+    /// The full write, for write and generic actions — params, staged data, the
+    /// [`original`](Changeset::original) row for an update or destroy, and the
+    /// tenant.
+    pub changeset: Option<&'a Changeset>,
+    /// The prepared query, for a read operation.
     pub query: Option<&'a Query>,
 }
 
-/// Which authorization question a [`PolicyRequest`] represents.
+impl<'a> PolicyRequest<'a> {
+    /// The persisted row an update or destroy acts on, if there is one.
+    pub fn original(&self) -> Option<&'a Record> {
+        self.changeset.and_then(|cs| cs.original.as_ref())
+    }
+
+    /// The tenant the action is scoped to, if any.
+    pub fn tenant(&self) -> Option<&'a crate::Value> {
+        match (self.changeset, self.query) {
+            (Some(cs), _) => cs.tenant.as_ref(),
+            (None, Some(q)) => q.tenant.as_ref(),
+            (None, None) => None,
+        }
+    }
+
+    fn operation(changeset: &'a Changeset) -> Self {
+        Self {
+            check: PolicyCheck::Operation,
+            kind: changeset.kind,
+            resource: &changeset.resource,
+            action: &changeset.action,
+            attribute: None,
+            actor: changeset.actor.as_ref(),
+            record: Some(&changeset.data),
+            changeset: Some(changeset),
+            query: None,
+        }
+    }
+
+    fn read(
+        resource: &'a str,
+        action: &'a str,
+        query: &'a Query,
+        actor: Option<&'a Record>,
+    ) -> Self {
+        Self {
+            check: PolicyCheck::Operation,
+            kind: ActionKind::Read,
+            resource,
+            action,
+            attribute: None,
+            actor,
+            record: None,
+            changeset: None,
+            query: Some(query),
+        }
+    }
+}
+
+/// Which question a [`PolicyRequest`] asks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicyCheck {
-    /// A write action (create/update/destroy/generic).
-    Write,
-    /// A read action (operation level).
-    Read,
-    /// The visibility of a single attribute on a returned row.
+    /// May this action run at all? The operation is in
+    /// [`PolicyRequest::kind`]. Default-deny: needs an affirmative
+    /// [`Allow`](Decision::Allow).
+    Operation,
+    /// May the actor see this attribute on a returned row? A
+    /// [`Forbid`](Decision::Forbid) redacts it to [`Value::Null`](crate::Value);
+    /// the read still succeeds.
     AttributeRead,
-    /// The permission to *set* a single attribute in a write. Unlike
-    /// [`AttributeRead`](PolicyCheck::AttributeRead) (which redacts on veto), a
-    /// vetoed attribute write **aborts the whole write** — a field being set
-    /// cannot be silently dropped.
+    /// May the actor set this attribute in a write? Consulted for each
+    /// attribute the caller supplied. A [`Forbid`](Decision::Forbid) fails the
+    /// whole write — a field being set cannot be silently dropped.
     AttributeWrite,
 }
 
-/// The seam for an **external authorization backend** — the "bring your own
-/// policy client" entry point.
+/// Build a [`Policy`] from a **plain closure** over the [`PolicyRequest`], for
+/// rules that need no IO. The policy analogue of
+/// [`change_lambda`](crate::ActionDef::change_lambda) and friends.
 ///
-/// Where [`Policy`] has four methods, a client answers every check through one
-/// [`authorize`](PolicyClient::authorize) call over a [`PolicyRequest`], so an
-/// OPA/Cedar/Oso/REST/gRPC integration only implements this and translates the
-/// request into its own protocol. Wrap the client in [`ClientPolicy`] to use it
-/// anywhere a [`Policy`] is expected (i.e. inside a [`ScopedPolicy`]).
-///
-/// The client is free to hold whatever async state it needs (an HTTP client, a
-/// connection pool, a compiled Cedar policy set). On a backend failure it should
-/// return [`Decision::Error`] — never a false [`Allow`](Decision::Allow) — so the
-/// domain fails the action closed.
-///
-/// # Mapping a backend verdict to a [`Decision`]
-///
-/// An external engine that renders a verdict (OPA/Cedar returning "allow" or
-/// "deny") should map:
-///
-/// - a positive verdict → [`Decision::Allow`] — an **affirmative** vote. Because
-///   the domain is default-deny and admit-on-affirmative, a client that only ever
-///   returned `NotApplicable` would never admit anything, so a real "allow" must
-///   be `Allow`.
-/// - a negative verdict → [`Decision::Forbid`] (with the engine's reason);
-/// - an engine that can genuinely *abstain* (e.g. "no policy applies to this
-///   input") → [`Decision::NotApplicable`], letting other registered policies (or
-///   the set default) decide;
-/// - unreachable / timeout / malformed response → [`Decision::Error`], which the
-///   domain turns into [`Error::PolicyError`](crate::Error::PolicyError),
-///   fail-closed.
-///
-/// Most engines are the authority for the whole scope they're wrapped in, so the
-/// common mapping is simply allow → `Allow`, deny → `Forbid`, failure → `Error`.
-#[async_trait]
-pub trait PolicyClient: Send + Sync {
-    /// Decide `request`. Return [`Decision::Error`] if the backend could not be
-    /// reached or produced no verdict; a positive verdict must be an affirmative
-    /// [`Decision::Allow`] (see the trait docs on mapping verdicts).
-    async fn authorize(&self, request: PolicyRequest<'_>) -> Decision;
-}
-
-/// Adapts any [`PolicyClient`] into a [`Policy`], routing each of the four
-/// [`Policy`] methods into a single [`PolicyClient::authorize`] call with the
-/// matching [`PolicyRequest`]. This is what lets a user drop an external
-/// authorization backend straight into a [`ScopedPolicy`]:
-///
-/// ```
-/// # use std::sync::Arc;
-/// # use async_trait::async_trait;
-/// # use ash_domain::{ClientPolicy, Decision, PolicyClient, PolicyRequest, PolicySet, ScopedPolicy};
-/// struct MyOpaClient; // holds an HTTP client, base URL, etc.
-/// #[async_trait]
-/// impl PolicyClient for MyOpaClient {
-///     async fn authorize(&self, req: PolicyRequest<'_>) -> Decision {
-///         // ... call out to OPA; on network failure:
-///         // return Decision::Error("opa unreachable".into());
-///         let _ = req;
-///         Decision::Allow
-///     }
-/// }
-///
-/// let policies = PolicySet::new().with(ScopedPolicy::resource(
-///     "invoice",
-///     "opa",
-///     Arc::new(ClientPolicy::new(Arc::new(MyOpaClient))),
-/// ));
-/// # let _ = policies;
-/// ```
-pub struct ClientPolicy {
-    client: Arc<dyn PolicyClient>,
-}
-
-impl ClientPolicy {
-    /// Wrap a client so it can be used as a [`Policy`].
-    pub fn new(client: Arc<dyn PolicyClient>) -> Self {
-        Self { client }
-    }
-}
-
-#[async_trait]
-impl Policy for ClientPolicy {
-    async fn authorize(&self, changeset: &Changeset) -> Decision {
-        self.client
-            .authorize(PolicyRequest {
-                kind: PolicyCheck::Write,
-                resource: &changeset.resource,
-                action: &changeset.action,
-                attribute: None,
-                actor: changeset.actor.as_ref(),
-                record: Some(&changeset.data),
-                query: None,
-            })
-            .await
-    }
-
-    async fn authorize_read(
-        &self,
-        resource: &str,
-        action: &str,
-        query: &Query,
-        actor: Option<&Record>,
-    ) -> Decision {
-        self.client
-            .authorize(PolicyRequest {
-                kind: PolicyCheck::Read,
-                resource,
-                action,
-                attribute: None,
-                actor,
-                record: None,
-                query: Some(query),
-            })
-            .await
-    }
-
-    async fn authorize_attribute_read(
-        &self,
-        resource: &str,
-        action: &str,
-        attribute: &str,
-        record: &Record,
-        actor: Option<&Record>,
-    ) -> Decision {
-        self.client
-            .authorize(PolicyRequest {
-                kind: PolicyCheck::AttributeRead,
-                resource,
-                action,
-                attribute: Some(attribute),
-                actor,
-                record: Some(record),
-                query: None,
-            })
-            .await
-    }
-
-    async fn authorize_attribute_write(
-        &self,
-        resource: &str,
-        action: &str,
-        attribute: &str,
-        changeset: &Changeset,
-        actor: Option<&Record>,
-    ) -> Decision {
-        self.client
-            .authorize(PolicyRequest {
-                kind: PolicyCheck::AttributeWrite,
-                resource,
-                action,
-                attribute: Some(attribute),
-                actor,
-                // The changeset's staged data — what the write intends to persist.
-                record: Some(&changeset.data),
-                query: None,
-            })
-            .await
-    }
-}
-
-/// Build a [`Policy`] from a **plain closure** over the uniform
-/// [`PolicyRequest`] — the policy analogue of the pipeline's lambda adapters
-/// ([`change_lambda`](crate::ActionDef::change_lambda),
-/// [`validate_lambda`](crate::ActionDef::validate_lambda), …), for rules that
-/// don't warrant a hand-written [`Policy`] type.
-///
-/// The closure receives every check — [`kind`](PolicyRequest::kind) says which
-/// of the four it is — and returns a [`Decision`]. Under default-deny the
-/// closure must **affirmatively** return [`Decision::Allow`] to admit an
-/// operation; return [`Decision::NotApplicable`] to abstain, and for every
-/// check the rule has no opinion on (attribute checks in particular, which are
-/// visible-unless-forbidden). Routing reuses [`ClientPolicy`]'s translation,
-/// so each check carries exactly what the corresponding [`Policy`] method
-/// would see.
-///
-/// The closure is synchronous — a rule that needs IO implements [`Policy`] or
-/// [`PolicyClient`] instead.
+/// Under default-deny the closure must **affirmatively** return
+/// [`Decision::Allow`] to admit an operation, and should return
+/// [`Decision::NotApplicable`] for every check it has no opinion on.
 ///
 /// ```
 /// use ash_domain::{policy_lambda, Decision, PolicyCheck, PolicySet, ScopedPolicy};
 ///
-/// // Owner-only: admit a write iff the actor owns the record.
-/// let owner_only = policy_lambda(|req| match req.kind {
-///     PolicyCheck::Write => {
-///         let actor_id = req.actor.and_then(|a| a.get("id"));
-///         let owner_id = req.record.and_then(|r| r.get("owner_id"));
-///         match (actor_id, owner_id) {
-///             (Some(a), Some(o)) if a == o => Decision::Allow,
-///             _ => Decision::Forbid("not the owner".into()),
-///         }
+/// // Admins may do anything; everyone else is left to other policies.
+/// let admins = policy_lambda(|req| match req.check {
+///     PolicyCheck::Operation => {
+///         let role = req.actor.and_then(|a| a.get("role")).and_then(|r| r.as_str());
+///         if role == Some("admin") { Decision::Allow } else { Decision::NotApplicable }
 ///     }
-///     // No opinion on reads or attribute checks.
 ///     _ => Decision::NotApplicable,
 /// });
 ///
-/// let policies =
-///     PolicySet::new().with(ScopedPolicy::resource("todo", "owner-only", owner_only));
+/// let policies = PolicySet::new().with(ScopedPolicy::domain("admins", admins));
 /// # let _ = policies;
 /// ```
 pub fn policy_lambda<F>(f: F) -> Arc<dyn Policy>
 where
     F: Fn(&PolicyRequest<'_>) -> Decision + Send + Sync + 'static,
 {
-    /// The closure as a [`PolicyClient`], so [`ClientPolicy`] does the
-    /// method-to-request translation once, not a second time here.
-    struct LambdaClient<F>(F);
+    struct Lambda<F>(F);
 
     #[async_trait]
-    impl<F> PolicyClient for LambdaClient<F>
+    impl<F> Policy for Lambda<F>
     where
         F: Fn(&PolicyRequest<'_>) -> Decision + Send + Sync,
     {
-        async fn authorize(&self, request: PolicyRequest<'_>) -> Decision {
-            (self.0)(&request)
+        async fn authorize(&self, request: &PolicyRequest<'_>) -> Decision {
+            (self.0)(request)
         }
     }
 
-    Arc::new(ClientPolicy::new(Arc::new(LambdaClient(f))))
+    Arc::new(Lambda(f))
 }
 
 /// A [`Policy`] tagged with the [`Scope`] at which it applies. Stored in a
@@ -661,10 +505,8 @@ impl ScopedPolicy {
 /// The ordered collection of [`ScopedPolicy`]s a [`Domain`](crate::Domain)
 /// enforces.
 ///
-/// The domain consults it three ways — [`authorize_write`](PolicySet::authorize_write),
-/// [`authorize_read`](PolicySet::authorize_read), and
-/// [`authorize_attribute_read`](PolicySet::authorize_attribute_read) — each
-/// gathering the policies whose [`Scope`] matches the target.
+/// For every [`PolicyCheck`] the domain gathers the policies whose [`Scope`]
+/// matches the target and combines their votes by the rules below.
 ///
 /// # Operations: default-deny, admit-on-affirmative
 ///
@@ -683,7 +525,7 @@ impl ScopedPolicy {
 /// so it never widens the operation gate for the resource it is scoped to —
 /// adding a policy can only *narrow* access, never open it. To *admit* an
 /// operation, register a policy that returns an affirmative `Allow` (see
-/// [`Admit`] and [`AllowAll`], or write one). An empty set denies everything;
+/// [`Admit`], or write one). An empty set denies everything;
 /// [`PolicySet::permissive`] is the explicit escape for tests, prototypes, or a
 /// domain gated outside `ash-domain`.
 ///
@@ -696,7 +538,7 @@ impl ScopedPolicy {
 /// [`Value::Null`](crate::Value)), and a [`Decision::Error`] during a field check
 /// still fails the whole read closed. Field redaction is opt-in per field
 /// (register a [`Scope::Attribute`] policy — or a broader domain/resource policy
-/// overriding [`authorize_attribute_read`](Policy::authorize_attribute_read)).
+/// that votes on [`PolicyCheck::AttributeRead`]).
 /// Default-denying every un-policied field would redact primary keys and break
 /// every read, so the operation gate is the fail-closed line and field policies
 /// narrow within it.
@@ -758,103 +600,35 @@ impl PolicySet {
         &self.policies
     }
 
-    /// Combine the operation-level decisions of every policy matching `target`
-    /// (attribute scopes excluded). The rule:
+    /// Combine the operation votes of every policy matching `request`
+    /// (attribute scopes excluded):
     ///
     /// 1. Any [`Forbid`](Decision::Forbid) or [`Error`](Decision::Error) wins
-    ///    immediately — deny-overrides, fail-closed. It stops the scan and
-    ///    propagates unchanged (never downgraded to allow).
-    /// 2. Otherwise, if at least one matching policy voted an affirmative
-    ///    [`Allow`](Decision::Allow), the operation is allowed.
-    /// 3. Otherwise — only [`NotApplicable`](Decision::NotApplicable) votes, or
-    ///    no policy matched at all — the set's default decides: `Forbid` under
-    ///    **default-deny**, `Allow` under [`permissive`](PolicySet::permissive).
-    ///
-    /// The key change from a plain match-and-no-veto scheme: *matching is not
-    /// consent*. A policy scoped broadly for field redaction that abstains on
-    /// operations (`NotApplicable`) no longer admits writes on that resource;
-    /// only an affirmative `Allow` opens the gate.
-    async fn authorize_operation(
-        &self,
-        target: Target<'_>,
-        changeset: Option<&Changeset>,
-        query: Option<&Query>,
-        actor: Option<&Record>,
-    ) -> Decision {
-        let mut matched = false;
-        let mut affirmed = false;
-        for scoped in &self.policies {
-            if !scoped.scope.matches(&target, false) {
-                continue;
-            }
-            matched = true;
-            let decision = match (changeset, query) {
-                (Some(cs), _) => scoped.policy.authorize(cs).await,
-                (None, Some(q)) => {
-                    scoped
-                        .policy
-                        .authorize_read(target.resource, target.action, q, actor)
-                        .await
-                }
-                (None, None) => Decision::NotApplicable,
-            };
-            match decision {
-                // Deny-overrides, fail-closed: propagate the veto unchanged.
-                Decision::Forbid(_) | Decision::Error(_) => return decision,
-                // An affirmative vote; keep scanning in case a later policy vetoes.
-                Decision::Allow => affirmed = true,
-                // No opinion — does not admit on its own.
-                Decision::NotApplicable => {}
-            }
-        }
-        if affirmed || self.permissive {
-            Decision::Allow
-        } else if matched {
-            // Policies matched the target but none affirmatively allowed it.
-            Decision::Forbid(format!(
-                "no policy affirmatively allows action `{}` on `{}` (default-deny; matching \
-                 policies abstained — add an affirmative Allow, e.g. an Admit policy)",
-                target.action, target.resource
-            ))
-        } else {
-            Decision::Forbid(format!(
-                "no policy authorizes action `{}` on `{}` (default-deny; register a policy \
-                 or use PolicySet::permissive)",
-                target.action, target.resource
-            ))
-        }
+    ///    immediately — deny-overrides, fail-closed.
+    /// 2. Otherwise at least one affirmative [`Allow`](Decision::Allow) admits.
+    /// 3. Otherwise the set's default decides: `Forbid` under default-deny,
+    ///    `Allow` under [`permissive`](PolicySet::permissive).
+    async fn authorize_operation(&self, request: &PolicyRequest<'_>) -> Decision {
+        self.explain_operation(request).await.decision
     }
 
-    /// **Dry-run** an operation decision: evaluate the policy set exactly as
-    /// [`authorize_operation`](PolicySet::authorize_operation) would, but return an
-    /// [`Explanation`] — the final [`Decision`], the label of the policy that
-    /// *decided* it, and every matching policy's individual vote — **without**
-    /// executing anything. Pure evaluation over the policies: no data layer, no
-    /// extensions, no events. See [`explain_write`](PolicySet::explain_write) /
-    /// [`explain_read`](PolicySet::explain_read).
-    async fn explain_operation(
-        &self,
-        target: Target<'_>,
-        changeset: Option<&Changeset>,
-        query: Option<&Query>,
-        actor: Option<&Record>,
-    ) -> Explanation {
+    /// Evaluate an operation exactly as [`authorize_operation`](Self::authorize_operation)
+    /// does, recording every matching policy's vote and which one decided.
+    async fn explain_operation(&self, request: &PolicyRequest<'_>) -> Explanation {
+        let target = Target {
+            resource: request.resource,
+            action: request.action,
+            attribute: None,
+        };
         let mut votes = Vec::new();
         let mut affirmed: Option<String> = None;
         for scoped in &self.policies {
-            if !scoped.scope.matches(&target, false) {
+            if !scoped.scope.matches(&target, false)
+                || !scoped.policy.votes_on(PolicyCheck::Operation)
+            {
                 continue;
             }
-            let decision = match (changeset, query) {
-                (Some(cs), _) => scoped.policy.authorize(cs).await,
-                (None, Some(q)) => {
-                    scoped
-                        .policy
-                        .authorize_read(target.resource, target.action, q, actor)
-                        .await
-                }
-                (None, None) => Decision::NotApplicable,
-            };
+            let decision = scoped.policy.authorize(request).await;
             votes.push(PolicyVote {
                 label: scoped.label.clone(),
                 decision: decision.clone(),
@@ -877,120 +651,92 @@ impl PolicySet {
                 Decision::NotApplicable => {}
             }
         }
-        if let Some(label) = affirmed {
-            Explanation {
-                decision: Decision::Allow,
-                deciding_policy: Some(label),
-                votes,
-            }
-        } else if self.permissive {
-            // The set default admitted it; no single policy decided.
-            Explanation {
-                decision: Decision::Allow,
-                deciding_policy: None,
-                votes,
-            }
-        } else if !votes.is_empty() {
-            Explanation {
-                decision: Decision::Forbid(format!(
-                    "no policy affirmatively allows action `{}` on `{}` (default-deny; matching \
-                     policies abstained — add an affirmative Allow, e.g. an Admit policy)",
-                    target.action, target.resource
-                )),
-                deciding_policy: None,
-                votes,
-            }
+        let decision = if affirmed.is_some() || self.permissive {
+            Decision::Allow
+        } else if votes.is_empty() {
+            Decision::Forbid(format!(
+                "no policy authorizes action `{}` on `{}` (default-deny; register a policy \
+                 or use PolicySet::permissive)",
+                request.action, request.resource
+            ))
         } else {
-            Explanation {
-                decision: Decision::Forbid(format!(
-                    "no policy authorizes action `{}` on `{}` (default-deny; register a policy \
-                     or use PolicySet::permissive)",
-                    target.action, target.resource
-                )),
-                deciding_policy: None,
-                votes,
-            }
+            Decision::Forbid(format!(
+                "no policy affirmatively allows action `{}` on `{}` (default-deny; matching \
+                 policies abstained — add an affirmative Allow, e.g. an Admit policy)",
+                request.action, request.resource
+            ))
+        };
+        Explanation {
+            decision,
+            deciding_policy: affirmed,
+            votes,
         }
     }
 
-    /// **Dry-run** a *write* decision from its `changeset`: the diagnostic
-    /// counterpart of [`authorize_write`](PolicySet::authorize_write). Returns the
-    /// [`Explanation`] (final decision, deciding policy, every vote) and runs the
-    /// operation gate **only** — no field-write pass, no persistence, no
-    /// extensions.
-    pub async fn explain_write(&self, changeset: &Changeset) -> Explanation {
-        let target = Target {
-            resource: &changeset.resource,
-            action: &changeset.action,
-            attribute: None,
-        };
-        self.explain_operation(target, Some(changeset), None, changeset.actor.as_ref())
+    /// Dry-run a write's operation gate. See [`Domain::explain_write`](crate::Domain::explain_write).
+    pub(crate) async fn explain_write(&self, changeset: &Changeset) -> Explanation {
+        self.explain_operation(&PolicyRequest::operation(changeset))
             .await
     }
 
-    /// **Dry-run** a *read* decision from its prepared `query`: the diagnostic
-    /// counterpart of [`authorize_read`](PolicySet::authorize_read).
-    pub async fn explain_read(
+    /// Dry-run a read's operation gate. See [`Domain::explain_read`](crate::Domain::explain_read).
+    pub(crate) async fn explain_read(
         &self,
         resource: &str,
         action: &str,
         query: &Query,
         actor: Option<&Record>,
     ) -> Explanation {
-        let target = Target {
-            resource,
-            action,
-            attribute: None,
-        };
-        self.explain_operation(target, None, Some(query), actor)
+        self.explain_operation(&PolicyRequest::read(resource, action, query, actor))
             .await
     }
 
-    /// Authorize a write action from its `changeset`, combining all matching
-    /// domain/resource/action policies by the operation rule (deny-overrides,
-    /// then admit-on-affirmative, else the set default). See [`PolicySet`].
-    pub async fn authorize_write(&self, changeset: &Changeset) -> Decision {
-        let target = Target {
-            resource: &changeset.resource,
-            action: &changeset.action,
-            attribute: None,
-        };
-        self.authorize_operation(target, Some(changeset), None, changeset.actor.as_ref())
+    /// Authorize a write or generic action from its `changeset`.
+    pub(crate) async fn authorize_write(&self, changeset: &Changeset) -> Decision {
+        self.authorize_operation(&PolicyRequest::operation(changeset))
             .await
     }
 
-    /// Authorize a read action from its prepared `query`, by the same operation
-    /// rule as [`authorize_write`](PolicySet::authorize_write).
-    pub async fn authorize_read(
+    /// Authorize a read action from its prepared `query`.
+    pub(crate) async fn authorize_read(
         &self,
         resource: &str,
         action: &str,
         query: &Query,
         actor: Option<&Record>,
     ) -> Decision {
-        let target = Target {
-            resource,
-            action,
-            attribute: None,
-        };
-        self.authorize_operation(target, None, Some(query), actor)
+        self.authorize_operation(&PolicyRequest::read(resource, action, query, actor))
             .await
     }
 
-    /// Judge the visibility of a single `attribute` on `record`. Consults every
-    /// domain/resource/attribute policy that matches; action scopes are **not**
-    /// consulted for attribute reads (they gate operations).
-    ///
-    /// **Visible-unless-forbidden** — the field rule, distinct from the operation
-    /// rule above: a field is shown unless a matching policy vetoes it. A
-    /// [`Forbid`](Decision::Forbid) redacts the field (and stops the scan); a
-    /// [`Decision::Error`] fails the whole read closed (propagated by the
-    /// caller). Both [`Allow`](Decision::Allow) and
-    /// [`NotApplicable`](Decision::NotApplicable) leave the field visible, so an
-    /// un-policied field is *not* redacted (default-denying every field would
-    /// null primary keys). The returned `Allow` here means "not forbidden",
-    /// unifying the affirmative and abstaining cases for the caller.
-    pub async fn authorize_attribute_read(
+    /// Run an attribute check over every matching domain / resource / attribute
+    /// policy (action scopes gate operations only). **Allowed unless
+    /// forbidden**: the first [`Forbid`](Decision::Forbid) or
+    /// [`Error`](Decision::Error) is returned; otherwise `Allow`.
+    async fn authorize_attribute(&self, request: &PolicyRequest<'_>) -> Decision {
+        let target = Target {
+            resource: request.resource,
+            action: request.action,
+            attribute: request.attribute,
+        };
+        for scoped in &self.policies {
+            if matches!(scoped.scope, Scope::Action { .. })
+                || !scoped.policy.votes_on(request.check)
+                || !scoped.scope.matches(&target, true)
+            {
+                continue;
+            }
+            let decision = scoped.policy.authorize(request).await;
+            if decision.is_veto() {
+                return decision;
+            }
+        }
+        Decision::Allow
+    }
+
+    /// Judge whether `attribute` of a returned `record` is visible. A
+    /// [`Forbid`](Decision::Forbid) means the domain redacts it.
+    pub(crate) async fn authorize_attribute_read(
         &self,
         resource: &str,
         action: &str,
@@ -998,118 +744,52 @@ impl PolicySet {
         record: &Record,
         actor: Option<&Record>,
     ) -> Decision {
-        let target = Target {
+        self.authorize_attribute(&PolicyRequest {
+            check: PolicyCheck::AttributeRead,
+            kind: ActionKind::Read,
             resource,
             action,
             attribute: Some(attribute),
-        };
-        for scoped in &self.policies {
-            // Action-scoped policies gate the operation, not field visibility.
-            if matches!(scoped.scope, Scope::Action { .. }) {
-                continue;
-            }
-            // A policy that declares it never votes on field visibility is
-            // skipped without awaiting it — this runs once per row per
-            // attribute, so an operation-only policy in the set would otherwise
-            // cost an await per field for nothing.
-            if !scoped.policy.redacts() {
-                continue;
-            }
-            if !scoped.scope.matches(&target, true) {
-                continue;
-            }
-            let decision = scoped
-                .policy
-                .authorize_attribute_read(resource, action, attribute, record, actor)
-                .await;
-            // Only a veto (Forbid) or a backend Error acts; an abstaining
-            // NotApplicable (and an affirmative Allow) leave the field visible,
-            // so keep scanning for a later veto rather than short-circuiting.
-            if decision.is_veto() {
-                return decision;
-            }
-        }
-        Decision::Allow
+            actor,
+            record: Some(record),
+            changeset: None,
+            query: None,
+        })
+        .await
     }
 
-    /// Judge whether a single `attribute` may be **set** in the write described by
-    /// `changeset`. Consults every domain/resource/attribute policy that matches;
-    /// action scopes are **not** consulted (they gate the operation).
-    ///
-    /// **Writable-unless-forbidden** — the same shape as
-    /// [`authorize_attribute_read`](PolicySet::authorize_attribute_read), and for
-    /// the same reason: an operation is already default-denied at the gate, so a
-    /// field is settable unless a matching policy vetoes it. Requiring an
-    /// affirmative field-write `Allow` for every column would make every write
-    /// demand a policy per attribute and break the moment a new attribute is added.
-    /// A [`Forbid`](Decision::Forbid) here is a hard veto (the caller aborts the
-    /// whole write — a field being set cannot be silently dropped the way a read is
-    /// nulled); a [`Decision::Error`] fails the write closed; both
-    /// [`Allow`](Decision::Allow) and [`NotApplicable`](Decision::NotApplicable)
-    /// leave the field writable.
-    pub async fn authorize_attribute_write(
+    /// Judge whether `attribute` may be set in the write described by
+    /// `changeset`. A [`Forbid`](Decision::Forbid) fails the whole write.
+    pub(crate) async fn authorize_attribute_write(
         &self,
-        resource: &str,
-        action: &str,
         attribute: &str,
         changeset: &Changeset,
-        actor: Option<&Record>,
     ) -> Decision {
-        let target = Target {
-            resource,
-            action,
+        self.authorize_attribute(&PolicyRequest {
+            check: PolicyCheck::AttributeWrite,
             attribute: Some(attribute),
-        };
-        for scoped in &self.policies {
-            // Action-scoped policies gate the operation, not field writes.
-            if matches!(scoped.scope, Scope::Action { .. }) {
-                continue;
-            }
-            if !scoped.scope.matches(&target, true) {
-                continue;
-            }
-            let decision = scoped
-                .policy
-                .authorize_attribute_write(resource, action, attribute, changeset, actor)
-                .await;
-            // Only a veto (Forbid) or backend Error acts; keep scanning otherwise.
-            if decision.is_veto() {
-                return decision;
-            }
-        }
-        Decision::Allow
+            ..PolicyRequest::operation(changeset)
+        })
+        .await
     }
 
-    /// `true` if any policy could veto a field write, i.e. the domain must run the
-    /// caller's supplied fields through
-    /// [`authorize_attribute_write`](PolicySet::authorize_attribute_write). Same
-    /// conservative rule as [`has_attribute_policies`](PolicySet::has_attribute_policies):
-    /// only pure [`Scope::Action`] policies never gate a field write, so a
-    /// non-empty set holding anything else means fields are checked. Lets the
-    /// domain skip the per-field write pass for the common operation-only case.
-    pub fn has_attribute_write_policies(&self) -> bool {
-        self.policies
-            .iter()
-            .any(|p| !matches!(p.scope, Scope::Action { .. }))
+    /// `true` if any policy could veto a field write, so the domain must run the
+    /// supplied fields through the attribute-write check.
+    pub(crate) fn has_attribute_write_policies(&self) -> bool {
+        self.has_attribute_votes(PolicyCheck::AttributeWrite)
     }
 
-    /// `true` if any policy could redact a field, i.e. the domain must walk
-    /// returned rows through [`authorize_attribute_read`](PolicySet::authorize_attribute_read).
-    ///
-    /// Two things exclude a policy: an [`Scope::Action`] scope (it gates the
-    /// operation, never field visibility), and a policy that declares
-    /// [`redacts`](Policy::redacts) `false` (it does not implement
-    /// `authorize_attribute_read` at all). Everything else is assumed to redact,
-    /// because the default of `redacts` is `true` — a policy that says nothing is
-    /// still consulted.
-    ///
-    /// This is what lets the domain skip the per-row pass entirely for the common
-    /// operation-only case, and the per-row pass is expensive: one call per row
-    /// per attribute.
-    pub fn has_attribute_policies(&self) -> bool {
+    /// `true` if any policy could redact a field, so the domain must walk
+    /// returned rows through the attribute-read check (one call per row per
+    /// attribute — worth skipping for the operation-only case).
+    pub(crate) fn has_attribute_policies(&self) -> bool {
+        self.has_attribute_votes(PolicyCheck::AttributeRead)
+    }
+
+    fn has_attribute_votes(&self, check: PolicyCheck) -> bool {
         self.policies
             .iter()
-            .any(|p| !matches!(p.scope, Scope::Action { .. }) && p.policy.redacts())
+            .any(|p| !matches!(p.scope, Scope::Action { .. }) && p.policy.votes_on(check))
     }
 
     /// Build a [`PolicyNode`] tree describing every registered policy grouped by
@@ -1256,7 +936,7 @@ impl PolicyNode {
 }
 
 /// The report a read returns alongside its rows: which attributes were redacted
-/// to [`Value::Null`](crate::Value) by an [`authorize_attribute_read`](Policy::authorize_attribute_read)
+/// to [`Value::Null`](crate::Value) by an [attribute-read](PolicyCheck::AttributeRead)
 /// denial, and why. The rows themselves already have the offending fields
 /// nulled; this tells the caller *what* was hidden so it can present it
 /// differently (drop the field, mask it, surface a notice) per its own rules.
@@ -1287,8 +967,8 @@ impl ReadReport {
 
 /// The result of a **dry-run** authorization: what the policy set *would* decide,
 /// which policy decided it, and how each matching policy voted — produced by
-/// [`PolicySet::explain_write`] / [`PolicySet::explain_read`] (and the
-/// [`Domain`](crate::Domain) `explain_*` wrappers) without running the action.
+/// [`Domain::explain_write`](crate::Domain::explain_write) /
+/// [`Domain::explain_read`](crate::Domain::explain_read) without running the action.
 ///
 /// It is purely diagnostic: no data layer, extension, or event is touched
 /// producing it, so it is safe to call for a "would this be allowed / why?"
@@ -1358,99 +1038,26 @@ pub struct AuthorizedOne<T> {
     pub report: ReadReport,
 }
 
-/// A convenience [`Policy`] that forbids one thing with a fixed reason,
-/// depending on how it is scoped. Useful for quick rules and tests; real
-/// deployments implement [`Policy`] with their own logic.
+/// A [`Policy`] that forbids everything it is scoped to, with a fixed reason.
 ///
-/// It denies operations (`authorize`/`authorize_read`), attribute reads, **and**
-/// attribute writes unconditionally, so scope it narrowly (e.g. an
-/// [`Scope::Attribute`] to hide *and* freeze a field, or an [`Scope::Action`] to
-/// disable an operation). Note an attribute-scoped `Deny` therefore both redacts
-/// the field on read **and** forbids setting it on write; if you want only one,
-/// write a policy that overrides just that method.
+/// It vetoes operations, attribute reads **and** attribute writes, so scope it
+/// narrowly: an [`Scope::Action`] to disable an operation, or a
+/// [`Scope::Attribute`] to hide *and* freeze a field. To do only one of those,
+/// write a policy that checks [`PolicyRequest::check`].
 pub struct Deny(pub String);
 
 #[async_trait]
 impl Policy for Deny {
-    async fn authorize(&self, _changeset: &Changeset) -> Decision {
-        Decision::Forbid(self.0.clone())
-    }
-    async fn authorize_read(
-        &self,
-        _resource: &str,
-        _action: &str,
-        _query: &Query,
-        _actor: Option<&Record>,
-    ) -> Decision {
-        Decision::Forbid(self.0.clone())
-    }
-    async fn authorize_attribute_read(
-        &self,
-        _resource: &str,
-        _action: &str,
-        _attribute: &str,
-        _record: &Record,
-        _actor: Option<&Record>,
-    ) -> Decision {
-        Decision::Forbid(self.0.clone())
-    }
-    async fn authorize_attribute_write(
-        &self,
-        _resource: &str,
-        _action: &str,
-        _attribute: &str,
-        _changeset: &Changeset,
-        _actor: Option<&Record>,
-    ) -> Decision {
+    async fn authorize(&self, _request: &PolicyRequest<'_>) -> Decision {
         Decision::Forbid(self.0.clone())
     }
 }
 
-/// A policy that **affirmatively permits** every operation it is scoped to — the
-/// building block for the recommended pattern of "one admit policy + narrowing
-/// forbid policies".
+/// A [`Policy`] that **affirmatively admits** every operation it is scoped to,
+/// and has no opinion on attributes.
 ///
-/// Under default-deny/admit-on-affirmative this is *not* equivalent to
-/// registering nothing: a domain-scoped `AllowAll` casts an affirmative
-/// [`Allow`](Decision::Allow) on every operation (opening the gate everywhere,
-/// like [`PolicySet::permissive`] but visible in the [policy tree](PolicySet::tree)),
-/// and a narrower [`Scope`] opens just that resource or action. It stays out of
-/// the way of field visibility — `authorize_attribute_read` abstains, so it
-/// redacts nothing.
-///
-/// [`Admit`] is the same thing with a clearer name at the call site; they are
-/// interchangeable.
-pub struct AllowAll;
-
-#[async_trait]
-impl Policy for AllowAll {
-    // Operations only — it abstains on field visibility, so the domain can skip
-    // it in the per-row redaction pass entirely.
-    fn redacts(&self) -> bool {
-        false
-    }
-    async fn authorize(&self, _changeset: &Changeset) -> Decision {
-        Decision::Allow
-    }
-    async fn authorize_read(
-        &self,
-        _resource: &str,
-        _action: &str,
-        _query: &Query,
-        _actor: Option<&Record>,
-    ) -> Decision {
-        Decision::Allow
-    }
-    // authorize_attribute_read stays NotApplicable (default): admitting an
-    // operation is not the same as un-redacting a field, so this never
-    // overrides another policy's field veto.
-}
-
-/// Affirmatively admits every operation it is scoped to — an alias for
-/// [`AllowAll`] that reads better where the intent is "these are allowed".
-///
-/// The recommended shape under default-deny is one narrow `Admit` (or several)
-/// plus [`Deny`]/custom policies that narrow within it:
+/// The recommended shape under default-deny is one or more narrow `Admit`s plus
+/// [`Deny`] or custom policies that narrow within them:
 ///
 /// ```
 /// # use std::sync::Arc;
@@ -1462,25 +1069,18 @@ impl Policy for AllowAll {
 ///     .with(ScopedPolicy::attribute("todo", "secret", "hide-secret", Arc::new(Deny("hidden".into()))));
 /// # let _ = policies;
 /// ```
+///
+/// A domain-scoped `Admit` opens every operation, like
+/// [`PolicySet::permissive`], but shows up in the [policy tree](PolicySet::tree).
 pub struct Admit;
 
 #[async_trait]
 impl Policy for Admit {
-    // Operations only, like `AllowAll` — nothing to consult per field.
-    fn redacts(&self) -> bool {
-        false
-    }
-    async fn authorize(&self, _changeset: &Changeset) -> Decision {
+    async fn authorize(&self, _request: &PolicyRequest<'_>) -> Decision {
         Decision::Allow
     }
-    async fn authorize_read(
-        &self,
-        _resource: &str,
-        _action: &str,
-        _query: &Query,
-        _actor: Option<&Record>,
-    ) -> Decision {
-        Decision::Allow
+    fn votes_on(&self, check: PolicyCheck) -> bool {
+        check == PolicyCheck::Operation
     }
 }
 
@@ -1503,36 +1103,7 @@ mod tests {
     }
     #[async_trait]
     impl Policy for Vote {
-        async fn authorize(&self, _cs: &Changeset) -> Decision {
-            self.0.clone()
-        }
-        async fn authorize_read(
-            &self,
-            _resource: &str,
-            _action: &str,
-            _query: &Query,
-            _actor: Option<&Record>,
-        ) -> Decision {
-            self.0.clone()
-        }
-        async fn authorize_attribute_read(
-            &self,
-            _resource: &str,
-            _action: &str,
-            _attribute: &str,
-            _record: &Record,
-            _actor: Option<&Record>,
-        ) -> Decision {
-            self.0.clone()
-        }
-        async fn authorize_attribute_write(
-            &self,
-            _resource: &str,
-            _action: &str,
-            _attribute: &str,
-            _cs: &Changeset,
-            _actor: Option<&Record>,
-        ) -> Decision {
+        async fn authorize(&self, _request: &PolicyRequest<'_>) -> Decision {
             self.0.clone()
         }
     }
@@ -1719,7 +1290,7 @@ mod tests {
         let cs = changeset();
         for combo in combinations(3) {
             let decision = set(&combo, false)
-                .authorize_attribute_write("note", "create", "title", &cs, None)
+                .authorize_attribute_write("title", &cs)
                 .await;
             let vetoed = combo.iter().any(Decision::is_veto);
             assert_eq!(

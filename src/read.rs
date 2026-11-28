@@ -1010,15 +1010,16 @@ mod tests {
     struct HideOnRead;
     #[async_trait::async_trait]
     impl crate::policy::Policy for HideOnRead {
-        async fn authorize_attribute_read(
+        async fn authorize(
             &self,
-            _resource: &str,
-            _action: &str,
-            _attribute: &str,
-            _record: &Record,
-            _actor: Option<&Record>,
+            req: &crate::policy::PolicyRequest<'_>,
         ) -> crate::policy::Decision {
-            crate::policy::Decision::Forbid("hidden".into())
+            match req.check {
+                crate::policy::PolicyCheck::AttributeRead => {
+                    crate::policy::Decision::Forbid("hidden".into())
+                }
+                _ => crate::policy::Decision::NotApplicable,
+            }
         }
     }
 

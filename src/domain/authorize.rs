@@ -144,13 +144,7 @@ impl Domain {
             }
             let decision = self
                 .policies
-                .authorize_attribute_write(
-                    &cs.resource,
-                    &cs.action,
-                    &attr.name,
-                    cs,
-                    cs.actor.as_ref(),
-                )
+                .authorize_attribute_write(&attr.name, cs)
                 .await;
             if let Err(e) = decision_to_result(decision) {
                 self.notify_denied(&cs.resource, &cs.action, cs.actor.as_ref(), &e)
@@ -257,7 +251,7 @@ impl Domain {
 
     /// Authorize destination `rows` produced while loading a relationship, so a
     /// loaded relation is gated exactly like a top-level read of that resource:
-    /// the operation-level [`authorize_read`](PolicySet::authorize_read) must
+    /// the read operation check must
     /// allow it (a denial fails the whole load), then attribute policies redact
     /// forbidden fields in place.
     ///
@@ -296,8 +290,7 @@ impl Domain {
 /// succeeds, `Forbid` becomes [`Error::Forbidden`], and a client `Error` becomes
 /// the distinct [`Error::PolicyError`] (fail-closed authorization outage).
 ///
-/// [`PolicySet::authorize_write`]/[`authorize_read`](PolicySet::authorize_read)
-/// always resolve a bare [`Decision::NotApplicable`] to the set default before
+/// The operation gate always resolves a bare [`Decision::NotApplicable`] to the set default before
 /// returning, so it should not reach here; treat it as fail-closed deny in case
 /// a future caller passes an unresolved decision.
 pub(super) fn decision_to_result(decision: Decision) -> Result<()> {

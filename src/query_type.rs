@@ -8,7 +8,7 @@
 //!
 //! A typed query is **not a new execution path**. It is the ordinary
 //! [`Read`](crate::ActionKind::Read) — same
-//! [`authorize_read`](crate::Policy::authorize_read) operation gate, same
+//! read [operation gate](crate::PolicyCheck::Operation), same
 //! attribute redaction into a [`ReadReport`](crate::ReadReport) — entered through
 //! a different method so it can return a **user-declared aggregation resource**
 //! instead of the base resource's rows. You:
@@ -261,20 +261,18 @@ mod tests {
         assert_eq!(rows[0].get("secret").and_then(Value::as_str), Some("top"));
     }
 
-    // An attribute-read policy that always forbids `secret`. Every other Policy
-    // method defaults to `NotApplicable`, so this only overrides the field read.
+    // An attribute-read policy that always forbids `secret` and abstains on
+    // everything else.
     struct HideSecret;
     #[async_trait::async_trait]
     impl Policy for HideSecret {
-        async fn authorize_attribute_read(
-            &self,
-            _resource: &str,
-            _action: &str,
-            _attribute: &str,
-            _record: &Record,
-            _actor: Option<&Record>,
-        ) -> Decision {
-            Decision::Forbid("secret is hidden".into())
+        async fn authorize(&self, req: &crate::policy::PolicyRequest<'_>) -> Decision {
+            match req.check {
+                crate::policy::PolicyCheck::AttributeRead => {
+                    Decision::Forbid("secret is hidden".into())
+                }
+                _ => Decision::NotApplicable,
+            }
         }
     }
 

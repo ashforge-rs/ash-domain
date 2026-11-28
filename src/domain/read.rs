@@ -22,7 +22,7 @@ use super::{Domain, find_action, reject_unresolved_read_requests};
 
 impl Domain {
     /// Like [`read`](Domain::handle_action), but also returns the [`ReadReport`] naming
-    /// every attribute an [`authorize_attribute_read`](crate::Policy::authorize_attribute_read)
+    /// every attribute an [attribute-read](crate::PolicyCheck::AttributeRead)
     /// policy redacted (and why), so the caller can hide, mask, or annotate the
     /// nulled fields on its own terms.
     ///
@@ -67,7 +67,7 @@ impl Domain {
     ///
     /// **Authorization applies to loaded relations too.** Each follow-up read is
     /// gated exactly like a direct read of the destination resource: its
-    /// operation-level [`authorize_read`](crate::Policy::authorize_read) policies
+    /// read [operation](crate::PolicyCheck::Operation) policies
     /// must allow it (a denial fails the whole load), and its attribute policies
     /// redact forbidden fields on the loaded rows. (For a `many_to_many`, the
     /// join-table hop is an internal detail and is not separately authorized; the

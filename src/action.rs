@@ -285,7 +285,7 @@ impl ActionDef {
 /// `Clone` so a read-only [`Validation`] closure can take it by value (see
 /// [`ActionDef::validate_lambda`]); every field is itself cheaply cloneable
 /// (`String`, [`Record`], `Option<Value>`).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Changeset {
     /// The resource being acted on.
     pub resource: String,

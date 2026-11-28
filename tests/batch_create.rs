@@ -12,9 +12,8 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use ash_domain::action::Changeset;
 use ash_domain::datalayer::memory::InMemoryDataLayer;
-use ash_domain::policy::{Decision, Policy, ScopedPolicy};
+use ash_domain::policy::{Decision, Policy, PolicyRequest, ScopedPolicy};
 use ash_domain::{
     Context, Domain, DomainConfig, DomainContext, Error, PolicySet, Query, Record, Resource, Store,
     Value, async_trait, erase,
@@ -74,8 +73,12 @@ async fn create_many_returns_the_typed_rows_in_order() {
 struct NoBadNotes;
 #[async_trait]
 impl Policy for NoBadNotes {
-    async fn authorize(&self, cs: &Changeset) -> Decision {
-        match cs.data.get("title").and_then(Value::as_str) {
+    async fn authorize(&self, req: &PolicyRequest<'_>) -> Decision {
+        match req
+            .record
+            .and_then(|r| r.get("title"))
+            .and_then(Value::as_str)
+        {
             Some("bad") => Decision::Forbid("no bad notes".into()),
             _ => Decision::NotApplicable,
         }

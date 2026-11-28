@@ -21,6 +21,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ActionDef::create("create")`, and likewise for update and destroy actions.
   Code matching `ActionKind::Write` can use `kind.is_write()`.
 
+- `Policy` has a single method, `authorize(&self, &PolicyRequest) -> Decision`,
+  in place of `authorize`, `authorize_read`, `authorize_attribute_read` and
+  `authorize_attribute_write`. `PolicyRequest::check` (`Operation`,
+  `AttributeRead`, `AttributeWrite`) says which question is asked, and the new
+  `PolicyRequest::kind` gives the operation. The request also carries the full
+  `changeset`, so a policy can see the persisted row of an update or destroy
+  (`req.original()`) and the tenant (`req.tenant()`).
+- `PolicyClient` and `ClientPolicy` are removed: an external engine (OPA,
+  Cedar, a REST service) now implements `Policy` directly. `AllowAll` is removed
+  in favour of the identical `Admit`. `Policy::redacts()` is replaced by
+  `Policy::votes_on(check)`, which also lets a policy skip attribute-write
+  checks. `PolicyCheck::Write` / `Read` are merged into `PolicyCheck::Operation`.
+- `PolicySet::authorize_*` and `PolicySet::explain_*` are no longer public; use
+  `Domain::explain_write` / `explain_read` for dry runs.
+
+  **Migration:** move each old method's body into one `authorize`, branching on
+  `req.check` (and `req.kind` to tell reads from writes), and return
+  `Decision::NotApplicable` for the checks it used to leave at the default. A
+  `PolicyClient` impl becomes a `Policy` impl with the same body; drop the
+  `ClientPolicy::new` wrapper.
+
 ### Security
 
 - Fixed an authorization bypass: because write actions did not declare their

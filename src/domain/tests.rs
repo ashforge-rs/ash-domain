@@ -1871,16 +1871,19 @@ async fn domain_event_projects_to_notification() {
 }
 
 // ── scoped policies: operations + attribute reads + the tree ──────────────
-use crate::policy::{
-    ClientPolicy, Decision, Policy, PolicyClient, PolicyRequest, PolicySet, ScopedPolicy,
-};
+use crate::policy::{Decision, Policy, PolicyCheck, PolicyRequest, PolicySet, ScopedPolicy};
 
 /// Forbids the `destroy` operation for everyone.
 struct NoDestroy;
 #[async_trait::async_trait]
 impl Policy for NoDestroy {
-    async fn authorize(&self, cs: &Changeset) -> Decision {
-        Decision::Forbid(format!("{} may not be destroyed", cs.resource))
+    async fn authorize(&self, req: &PolicyRequest<'_>) -> Decision {
+        match req.check {
+            PolicyCheck::Operation => {
+                Decision::Forbid(format!("{} may not be destroyed", req.resource))
+            }
+            _ => Decision::NotApplicable,
+        }
     }
 }
 
@@ -1888,15 +1891,11 @@ impl Policy for NoDestroy {
 struct TitleForAdmins;
 #[async_trait::async_trait]
 impl Policy for TitleForAdmins {
-    async fn authorize_attribute_read(
-        &self,
-        _resource: &str,
-        _action: &str,
-        _attribute: &str,
-        _record: &Record,
-        actor: Option<&Record>,
-    ) -> Decision {
-        let is_admin = actor.and_then(|a| a.get("role")) == Some(&Value::from("admin"));
+    async fn authorize(&self, req: &PolicyRequest<'_>) -> Decision {
+        if req.check != PolicyCheck::AttributeRead {
+            return Decision::NotApplicable;
+        }
+        let is_admin = req.actor.and_then(|a| a.get("role")) == Some(&Value::from("admin"));
         if is_admin {
             Decision::Allow
         } else {
@@ -2013,15 +2012,11 @@ async fn policy_tree_groups_by_level() {
 struct TitleWriteForAdmins;
 #[async_trait::async_trait]
 impl Policy for TitleWriteForAdmins {
-    async fn authorize_attribute_write(
-        &self,
-        _resource: &str,
-        _action: &str,
-        _attribute: &str,
-        _changeset: &Changeset,
-        actor: Option<&Record>,
-    ) -> Decision {
-        let is_admin = actor.and_then(|a| a.get("role")) == Some(&Value::from("admin"));
+    async fn authorize(&self, req: &PolicyRequest<'_>) -> Decision {
+        if req.check != PolicyCheck::AttributeWrite {
+            return Decision::NotApplicable;
+        }
+        let is_admin = req.actor.and_then(|a| a.get("role")) == Some(&Value::from("admin"));
         if is_admin {
             Decision::Allow
         } else {
@@ -2573,14 +2568,13 @@ async fn loaded_relation_without_admit_on_destination_fails() {
 struct NoRead;
 #[async_trait::async_trait]
 impl Policy for NoRead {
-    async fn authorize_read(
-        &self,
-        resource: &str,
-        _action: &str,
-        _query: &Query,
-        _actor: Option<&Record>,
-    ) -> Decision {
-        Decision::Forbid(format!("{resource} reads forbidden"))
+    async fn authorize(&self, req: &PolicyRequest<'_>) -> Decision {
+        match (req.check, req.kind) {
+            (PolicyCheck::Operation, ActionKind::Read) => {
+                Decision::Forbid(format!("{} reads forbidden", req.resource))
+            }
+            _ => Decision::NotApplicable,
+        }
     }
 }
 
@@ -2990,21 +2984,25 @@ fn try_new_rejects_policy_scoped_to_unknown_target() {
 
 struct AllowAllPolicy;
 #[async_trait::async_trait]
-impl Policy for AllowAllPolicy {}
+impl Policy for AllowAllPolicy {
+    async fn authorize(&self, _req: &PolicyRequest<'_>) -> Decision {
+        Decision::NotApplicable
+    }
+}
 
-/// An external authorization client that always fails to reach a verdict,
-/// standing in for a down OPA/Cedar/REST backend.
+/// An external authorization backend that always fails to reach a verdict,
+/// standing in for a down OPA/Cedar/REST service.
 struct DownBackend;
 #[async_trait::async_trait]
-impl PolicyClient for DownBackend {
-    async fn authorize(&self, _req: PolicyRequest<'_>) -> Decision {
+impl Policy for DownBackend {
+    async fn authorize(&self, _req: &PolicyRequest<'_>) -> Decision {
         Decision::Error("authz backend unreachable".into())
     }
 }
 
 #[tokio::test]
 async fn client_backend_failure_fails_closed_with_policy_error() {
-    // A custom client wrapped as a Policy: when it errors, the write must
+    // An external backend as a Policy: when it errors, the write must
     // abort with the *distinct* PolicyError, not Forbidden and not silently.
     let d = Domain::new(
         DomainConfig {
@@ -3012,7 +3010,7 @@ async fn client_backend_failure_fails_closed_with_policy_error() {
             policies: PolicySet::new().with(ScopedPolicy::resource(
                 "note",
                 "external-authz",
-                Arc::new(ClientPolicy::new(Arc::new(DownBackend))),
+                Arc::new(DownBackend),
             )),
             ..DomainConfig::default()
         },
@@ -3039,16 +3037,9 @@ use crate::policy::{Admit, Decision as Dec};
 struct HideField(&'static str);
 #[async_trait::async_trait]
 impl Policy for HideField {
-    async fn authorize_attribute_read(
-        &self,
-        _resource: &str,
-        _action: &str,
-        attribute: &str,
-        _record: &Record,
-        _actor: Option<&Record>,
-    ) -> Dec {
-        if attribute == self.0 {
-            Dec::Forbid(format!("{attribute} hidden"))
+    async fn authorize(&self, req: &PolicyRequest<'_>) -> Dec {
+        if req.check == PolicyCheck::AttributeRead && req.attribute == Some(self.0) {
+            Dec::Forbid(format!("{} hidden", self.0))
         } else {
             Dec::NotApplicable
         }
@@ -3117,8 +3108,11 @@ async fn affirmative_allow_plus_abstaining_policy_allows() {
 struct AllowWrite;
 #[async_trait::async_trait]
 impl Policy for AllowWrite {
-    async fn authorize(&self, _cs: &Changeset) -> Dec {
-        Dec::Allow
+    async fn authorize(&self, req: &PolicyRequest<'_>) -> Dec {
+        match (req.check, req.kind) {
+            (PolicyCheck::Operation, kind) if kind != ActionKind::Read => Dec::Allow,
+            _ => Dec::NotApplicable,
+        }
     }
 }
 
@@ -4100,8 +4094,12 @@ async fn one_denied_row_persists_none_of_the_batch() {
 struct NoSecrets;
 #[async_trait::async_trait]
 impl crate::policy::Policy for NoSecrets {
-    async fn authorize(&self, cs: &Changeset) -> Decision {
-        match cs.data.get("body").and_then(Value::as_str) {
+    async fn authorize(&self, req: &PolicyRequest<'_>) -> Decision {
+        match req
+            .record
+            .and_then(|r| r.get("body"))
+            .and_then(Value::as_str)
+        {
             Some("secret") => Decision::Forbid("no secrets".into()),
             _ => Decision::NotApplicable,
         }
@@ -5385,7 +5383,7 @@ async fn a_too_deep_load_is_refused_before_any_read_runs() {
     );
 }
 
-// ── redaction skip: Policy::redacts ──────────────────────────────────────
+// ── redaction skip: Policy::votes_on ─────────────────────────────────────
 
 /// A policy that gates operations only and declares so — the common case the
 /// per-row redaction pass should skip entirely. It counts any field call it
@@ -5393,29 +5391,19 @@ async fn a_too_deep_load_is_refused_before_any_read_runs() {
 struct OpsOnly(Arc<std::sync::atomic::AtomicUsize>);
 #[async_trait::async_trait]
 impl Policy for OpsOnly {
-    fn redacts(&self) -> bool {
-        false
+    fn votes_on(&self, check: PolicyCheck) -> bool {
+        check == PolicyCheck::Operation
     }
-    async fn authorize_read(
-        &self,
-        _resource: &str,
-        _action: &str,
-        _query: &Query,
-        _actor: Option<&Record>,
-    ) -> Decision {
-        Decision::Allow
-    }
-    async fn authorize_attribute_read(
-        &self,
-        _resource: &str,
-        _action: &str,
-        _attribute: &str,
-        _record: &Record,
-        _actor: Option<&Record>,
-    ) -> Decision {
-        // Must never be reached: this policy declared it does not redact.
-        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Decision::NotApplicable
+    async fn authorize(&self, req: &PolicyRequest<'_>) -> Decision {
+        match (req.check, req.kind) {
+            (PolicyCheck::Operation, ActionKind::Read) => Decision::Allow,
+            (PolicyCheck::Operation, _) => Decision::NotApplicable,
+            // Must never be reached: this policy declared it votes on operations only.
+            _ => {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Decision::NotApplicable
+            }
+        }
     }
 }
 
@@ -5454,7 +5442,7 @@ async fn a_non_redacting_policy_is_not_consulted_per_field() {
     assert_eq!(
         calls.load(std::sync::atomic::Ordering::Relaxed),
         0,
-        "a policy declaring redacts()==false must not be consulted per field"
+        "a policy that does not vote on AttributeRead must not be consulted per field"
     );
 }
 
@@ -5514,7 +5502,7 @@ fn a_set_of_only_non_redacting_policies_skips_the_pass() {
         PolicySet::new().with(ScopedPolicy::domain("ops-only", Arc::new(OpsOnly(calls))));
     assert!(!ops_only.has_attribute_policies());
 
-    // Admit and AllowAll are operation-only too.
+    // Admit is operation-only too.
     assert!(
         !PolicySet::new()
             .with(ScopedPolicy::domain(
@@ -5683,4 +5671,57 @@ async fn changesets_carry_the_declared_operation() {
         *seen.lock().unwrap(),
         vec![ActionKind::Create, ActionKind::Update, ActionKind::Destroy]
     );
+}
+
+// ── the policy request carries the operation and the persisted row ───────
+
+/// Owner-only writes, decided from the request alone: creates are open,
+/// updates and destroys need the actor to own the *stored* row.
+#[tokio::test]
+async fn a_policy_sees_the_operation_and_the_original_row() {
+    let owner_writes = crate::policy::policy_lambda(|req| {
+        if req.check != PolicyCheck::Operation {
+            return Decision::NotApplicable;
+        }
+        match req.kind {
+            ActionKind::Create => Decision::Allow,
+            ActionKind::Update | ActionKind::Destroy => {
+                let actor = req.actor.and_then(|a| a.get("id"));
+                let owner = req.original().and_then(|row| row.get("title"));
+                match (actor, owner) {
+                    (Some(a), Some(o)) if a == o => Decision::Allow,
+                    _ => Decision::Forbid("not the owner".into()),
+                }
+            }
+            _ => Decision::NotApplicable,
+        }
+    });
+    let d = Domain::builder()
+        .register::<Gated>()
+        .policies(PolicySet::new().with(ScopedPolicy::resource("gated", "owner", owner_writes)))
+        .build();
+    let layer = Arc::new(InMemoryDataLayer::new());
+
+    let mut alice = Context::new(layer.clone()).with_actor(Record::from_iter([("id", "alice")]));
+    let row = d
+        .handle_action::<Gated>(
+            &mut alice,
+            "create",
+            ActionInput::create_record(Record::from_iter([("title", "alice")])),
+        )
+        .await
+        .unwrap()
+        .into_record()
+        .unwrap();
+    let id = row.get("id").cloned().unwrap();
+
+    let mut bob = Context::new(layer.clone()).with_actor(Record::from_iter([("id", "bob")]));
+    let denied = d
+        .handle_action::<Gated>(&mut bob, "destroy", ActionInput::destroy(id.clone()))
+        .await;
+    assert!(matches!(denied, Err(Error::Forbidden(_))), "{denied:?}");
+
+    d.handle_action::<Gated>(&mut alice, "destroy", ActionInput::destroy(id))
+        .await
+        .unwrap();
 }
