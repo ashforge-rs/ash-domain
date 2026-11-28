@@ -10,7 +10,7 @@
 //!   tenants.
 //! - [`limit`](Query::limit) — the **row bound**: a hard ceiling on how many rows
 //!   the layer may return. The domain sets it itself, from
-//!   [`DomainConfig::max_rows`](crate::DomainConfig::max_rows), when a caller
+//!   [`DomainBuilder::max_rows`](crate::DomainBuilder::max_rows), when a caller
 //!   leaves it unset — so a read is bounded whether or not the caller thought
 //!   about it — and checks it on the way back.
 //! - [`sort`](Query::sort) with [`after`](Query::after) or
@@ -71,7 +71,7 @@ pub struct Query {
     pub tenant: Option<Value>,
     /// A hard upper bound on the number of rows the layer may return, or `None`
     /// for "the caller set no bound" — in which case the domain sets one from
-    /// [`DomainConfig::max_rows`](crate::DomainConfig::max_rows) before the layer
+    /// [`DomainBuilder::max_rows`](crate::DomainBuilder::max_rows) before the layer
     /// ever sees the query.
     ///
     /// A layer must return at most this many rows
@@ -256,7 +256,7 @@ impl Query {
     /// The layer must honour it (see [`Query::limit`]); the domain checks that it
     /// did. A caller-set bound is taken as deliberate and passed through
     /// untouched — the domain's own
-    /// [`max_rows`](crate::DomainConfig::max_rows) ceiling only fills in for a
+    /// [`max_rows`](crate::DomainBuilder::max_rows) ceiling only fills in for a
     /// read that carries no bound of its own.
     ///
     /// ```

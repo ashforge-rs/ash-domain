@@ -11,10 +11,7 @@ use std::sync::Arc;
 use ash_domain::attribute::Attribute;
 use ash_domain::extension::audit::AuditExtension;
 use ash_domain::sandbox::Sandbox;
-use ash_domain::{
-    ActionDef, ActionInput, Domain, DomainConfig, DomainContext, Record, Resource, Result, erase,
-    expect_one,
-};
+use ash_domain::{ActionDef, ActionInput, Record, Resource, Result, expect_one};
 
 /// A minimal resource: an id and a body, with a single `create` write.
 struct Note;
@@ -38,16 +35,15 @@ impl Resource for Note {
 #[tokio::test]
 async fn audit_trail_lands_in_the_effect_log() -> Result<()> {
     let sb = Sandbox::new();
-    let config = DomainConfig {
-        resources: vec![erase::<Note>()],
-        extensions: vec![Arc::new(AuditExtension::new(sb.audit_backend()))],
-        ..sb.config()
-    };
-    let domain = Domain::new(config, DomainContext::new());
+    let domain = sb
+        .builder()
+        .register::<Note>()
+        .extension(Arc::new(AuditExtension::new(sb.audit_backend())))
+        .build();
     let mut ctx = sb.context();
 
     domain
-        .handle_action::<Note>(&mut ctx, "create", ActionInput::create(Record::new())?)
+        .run::<Note>(&mut ctx, "create", ActionInput::create(Record::new()))
         .await?;
 
     let audited = expect_one!(sb.effects, "audit", method: "note.create")?;
@@ -66,18 +62,12 @@ mod trace {
     async fn pipeline_trace_lands_in_order() -> Result<()> {
         let sb = Sandbox::new();
         let _guard = sb.collect_tracing();
-        let domain = Domain::new(
-            DomainConfig {
-                resources: vec![erase::<Note>()],
-                ..sb.config()
-            },
-            DomainContext::new(),
-        );
+        let domain = sb.builder().register::<Note>().build();
         domain.enable_tracing();
         let mut ctx = sb.context();
 
         domain
-            .handle_action::<Note>(&mut ctx, "create", ActionInput::create(Record::new())?)
+            .run::<Note>(&mut ctx, "create", ActionInput::create(Record::new()))
             .await?;
 
         // The action span, with its structure-only fields.
@@ -113,18 +103,17 @@ mod trace {
     async fn denied_action_traces_denied_and_nothing_further() -> Result<()> {
         let sb = Sandbox::new();
         let _guard = sb.collect_tracing();
-        let mut config = DomainConfig {
-            resources: vec![erase::<Note>()],
-            ..sb.config()
-        };
         // Default-deny: the scenario asserts the denial itself.
-        config.policies = PolicySet::new();
-        let domain = Domain::new(config, DomainContext::new());
+        let domain = sb
+            .builder()
+            .register::<Note>()
+            .policies(PolicySet::new())
+            .build();
         domain.enable_tracing();
         let mut ctx = sb.context();
 
         let err = domain
-            .handle_action::<Note>(&mut ctx, "create", ActionInput::create(Record::new())?)
+            .run::<Note>(&mut ctx, "create", ActionInput::create(Record::new()))
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Forbidden(_)), "got {err:?}");

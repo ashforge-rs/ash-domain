@@ -43,10 +43,10 @@
 use std::sync::Arc;
 
 use ash_domain::attribute::Attribute;
-use ash_domain::sandbox::{Effect, EffectLog, Sandbox, TransactionalSpyStore};
+use ash_domain::sandbox::{Effect, EffectLog, Sandbox, SeededIdGenerator, TransactionalSpyStore};
 use ash_domain::{
-    ActionDef, ActionInput, Context, DataLayer, Domain, DomainConfig, DomainContext, DomainEvent,
-    Error, EventHandler, Query, Record, Resource, Result, Value, erase, expect_none, expect_one,
+    ActionDef, ActionInput, Context, DataLayer, Domain, DomainEvent, Error, EventHandler, Query,
+    Record, Resource, Result, Value, expect_none, expect_one,
 };
 use async_trait::async_trait;
 
@@ -170,19 +170,20 @@ impl EventHandler for OutboxHandler {
 /// A domain over both resources, wired with the outbox handler. `publish`
 /// controls whether the post-commit half runs at all.
 fn outbox_domain(sb: &Sandbox, publish: bool) -> Domain {
-    Domain::new(
-        DomainConfig {
-            resources: vec![erase::<Order>(), erase::<Outbox>()],
-            // Replaces the sandbox's default RecordingHandler: this scenario is
-            // about *this* handler's two halves, not the generic event record.
-            event_handlers: vec![Arc::new(OutboxHandler {
-                log: sb.effects.clone(),
-                publish,
-            })],
-            ..sb.config()
-        },
-        DomainContext::new(),
-    )
+    // Not `sb.builder()`: that also installs the sandbox's RecordingHandler,
+    // and this scenario is about *this* handler's two halves, not the generic
+    // event record. So wire the sandbox's clock and ids by hand.
+    Domain::builder()
+        .clock(sb.clock.clone())
+        .id_generator(Arc::new(SeededIdGenerator::new(0)))
+        .permissive()
+        .register::<Order>()
+        .register::<Outbox>()
+        .event_handler(Arc::new(OutboxHandler {
+            log: sb.effects.clone(),
+            publish,
+        }))
+        .build()
 }
 
 /// Place one order, returning its id.
@@ -194,7 +195,7 @@ async fn place_order(
     let mut params = Record::new();
     params.insert("sku", sku);
     let order = domain
-        .handle_action::<Order>(ctx, "create", ActionInput::create_record(params))
+        .run::<Order>(ctx, "create", ActionInput::create(params))
         .await?
         .into_record()?;
     order

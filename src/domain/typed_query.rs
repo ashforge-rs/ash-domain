@@ -60,7 +60,7 @@ impl Domain {
     /// Like [`query`](Domain::query), but also returns the [`ReadReport`] naming
     /// every attribute an attribute-read policy redacted on the result rows, so the
     /// caller can hide, mask, or annotate the nulled fields itself — the typed-query
-    /// analogue of [`read_authorized`](Domain::read_authorized).
+    /// analogue of [`ReadRequest::with_report`](crate::ReadRequest::with_report).
     pub async fn query_authorized<Q, B>(
         &self,
         ctx: &Context<B>,

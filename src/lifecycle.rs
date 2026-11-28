@@ -9,7 +9,7 @@
 //! 1. **A close gate** — a shared [`AtomicBool`], the exact shape of the existing
 //!    `trace` gate. Once
 //!    [`begin_close`](crate::Domain::begin_close) flips it, every new call to
-//!    [`handle_action`](crate::Domain::handle_action) fails fast with
+//!    [`run`](crate::Domain::run) fails fast with
 //!    [`Error::Closing`](crate::Error::Closing) **before** it does anything
 //!    observable. It is a cooperative "stop accepting new work" signal, not a
 //!    forced halt: work another thread has already entered runs to completion

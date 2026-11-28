@@ -6,8 +6,10 @@ use std::sync::Arc;
 use crate::attribute::{AttrType, Attribute};
 use crate::datalayer::DataLayer;
 use crate::datalayer::memory::InMemoryDataLayer;
+use crate::domain::DomainConfig;
+use crate::resource::erase;
 use crate::resource::{Cardinality, Relationship, TenantStrategy};
-use crate::{ActionDef, Context, Deny, DomainConfig, Query, Record, Resource, Value, erase};
+use crate::{ActionDef, Context, Deny, Query, Record, Resource, Value};
 
 use super::*;
 use crate::action::{ActionInput, Changeset};
@@ -37,14 +39,14 @@ fn tracing_gate_toggles_and_is_shared_across_clones() {
     assert!(cloned.tracing_enabled());
 }
 
-/// Test-only ergonomic verbs over [`Domain::handle_action`]. These are **not**
-/// public API — the public surface is `handle_action` alone — they exist so the
+/// Test-only ergonomic verbs over [`Domain::run`]. These are **not**
+/// public API — the public surface is `run` alone — they exist so the
 /// tests below read as `d.create::<R>(…)` while exercising the real dispatch and
 /// its raw-[`Record`] outcomes. Every test resource here has `Data = Record`, so
 /// the helpers hand back raw records directly.
 #[allow(dead_code)]
 trait DomainTestExt {
-    async fn create<R: Resource>(
+    async fn create_as<R: Resource>(
         &self,
         ctx: &mut Context<impl Store>,
         action: &str,
@@ -58,20 +60,20 @@ trait DomainTestExt {
         action: &str,
         query: Query,
     ) -> Result<Vec<Record>>;
-    async fn update<R: Resource>(
+    async fn update_as<R: Resource>(
         &self,
         ctx: &mut Context<impl Store>,
         action: &str,
         id: Value,
         params: impl IntoRecord,
     ) -> Result<Record>;
-    async fn destroy<R: Resource>(
+    async fn destroy_as<R: Resource>(
         &self,
         ctx: &mut Context<impl Store>,
         action: &str,
         id: Value,
     ) -> Result<()>;
-    async fn run<R: Resource>(
+    async fn run_as<R: Resource>(
         &self,
         ctx: &mut Context<impl Store>,
         action: &str,
@@ -80,13 +82,13 @@ trait DomainTestExt {
 }
 
 impl DomainTestExt for Domain {
-    async fn create<R: Resource>(
+    async fn create_as<R: Resource>(
         &self,
         ctx: &mut Context<impl Store>,
         action: &str,
         params: impl IntoRecord,
     ) -> Result<Record> {
-        self.handle_action::<R>(ctx, action, ActionInput::create(params)?)
+        self.run::<R>(ctx, action, ActionInput::create(params.into_record()?))
             .await?
             .into_record()
     }
@@ -97,39 +99,38 @@ impl DomainTestExt for Domain {
         query: Query,
     ) -> Result<Vec<Record>> {
         // Reads take a shared context; call the real read path directly (the
-        // same one `handle_action`'s read arm uses) so the test sites keep
+        // same one `run`'s read arm uses) so the test sites keep
         // their `&ctx` borrow.
         let (records, _, _) = self.read_records::<R>(ctx, action, query).await?;
         Ok(records)
     }
-    async fn update<R: Resource>(
+    async fn update_as<R: Resource>(
         &self,
         ctx: &mut Context<impl Store>,
         action: &str,
         id: Value,
         params: impl IntoRecord,
     ) -> Result<Record> {
-        self.handle_action::<R>(ctx, action, ActionInput::update(id, params)?)
+        self.run::<R>(ctx, action, ActionInput::update(id, params.into_record()?))
             .await?
             .into_record()
     }
-    async fn destroy<R: Resource>(
+    async fn destroy_as<R: Resource>(
         &self,
         ctx: &mut Context<impl Store>,
         action: &str,
         id: Value,
     ) -> Result<()> {
-        self.handle_action::<R>(ctx, action, ActionInput::destroy(id))
-            .await?;
+        self.run::<R>(ctx, action, ActionInput::destroy(id)).await?;
         Ok(())
     }
-    async fn run<R: Resource>(
+    async fn run_as<R: Resource>(
         &self,
         ctx: &mut Context<impl Store>,
         action: &str,
         input: impl IntoRecord,
     ) -> Result<Value> {
-        self.handle_action::<R>(ctx, action, ActionInput::generic(input)?)
+        self.run::<R>(ctx, action, ActionInput::generic(input.into_record()?))
             .await?
             .into_value()
     }
@@ -184,7 +185,7 @@ async fn tenant_missing_is_an_error() {
     let d = domain();
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
     let err = d
-        .create::<Note>(&mut ctx, "create", Record::from_iter([("title", "x")]))
+        .create_as::<Note>(&mut ctx, "create", Record::from_iter([("title", "x")]))
         .await;
     assert!(matches!(err, Err(Error::MissingTenant(_))));
 }
@@ -197,14 +198,14 @@ async fn create_stamps_tenant_and_read_is_isolated() {
     let mut acme = Context::new(layer.clone());
     acme.set_tenant("acme");
     let n = d
-        .create::<Note>(&mut acme, "create", Record::from_iter([("title", "a")]))
+        .create_as::<Note>(&mut acme, "create", Record::from_iter([("title", "a")]))
         .await
         .unwrap();
     assert_eq!(n.get("org_id"), Some(&Value::from("acme")));
 
     let mut globex = Context::new(layer.clone());
     globex.set_tenant("globex");
-    d.create::<Note>(&mut globex, "create", Record::from_iter([("title", "b")]))
+    d.create_as::<Note>(&mut globex, "create", Record::from_iter([("title", "b")]))
         .await
         .unwrap();
 
@@ -232,7 +233,7 @@ async fn cross_tenant_update_and_destroy_are_not_found() {
     let mut acme = Context::new(layer.clone());
     acme.set_tenant("acme");
     let n = d
-        .create::<Note>(&mut acme, "create", Record::from_iter([("title", "a")]))
+        .create_as::<Note>(&mut acme, "create", Record::from_iter([("title", "a")]))
         .await
         .unwrap();
     let id = n.get("id").unwrap().clone();
@@ -241,7 +242,7 @@ async fn cross_tenant_update_and_destroy_are_not_found() {
     let mut globex = Context::new(layer.clone());
     globex.set_tenant("globex");
     let upd = d
-        .update::<Note>(
+        .update_as::<Note>(
             &mut globex,
             "update",
             id.clone(),
@@ -249,11 +250,13 @@ async fn cross_tenant_update_and_destroy_are_not_found() {
         )
         .await;
     assert!(matches!(upd, Err(Error::NotFound(_))));
-    let del = d.destroy::<Note>(&mut globex, "destroy", id.clone()).await;
+    let del = d
+        .destroy_as::<Note>(&mut globex, "destroy", id.clone())
+        .await;
     assert!(matches!(del, Err(Error::NotFound(_))));
 
     // The owning tenant still can.
-    d.update::<Note>(
+    d.update_as::<Note>(
         &mut acme,
         "update",
         id.clone(),
@@ -270,14 +273,14 @@ async fn update_cannot_move_a_record_across_tenants() {
     let mut acme = Context::new(layer.clone());
     acme.set_tenant("acme");
     let n = d
-        .create::<Note>(&mut acme, "create", Record::from_iter([("title", "a")]))
+        .create_as::<Note>(&mut acme, "create", Record::from_iter([("title", "a")]))
         .await
         .unwrap();
     let id = n.get("id").unwrap().clone();
 
     // Even if the caller passes a different org_id, the stamp is authoritative.
     let updated = d
-        .update::<Note>(
+        .update_as::<Note>(
             &mut acme,
             "update",
             id,
@@ -295,12 +298,12 @@ async fn cross_tenant_read_opt_in_sees_all_tenants() {
 
     let mut acme = Context::new(layer.clone());
     acme.set_tenant("acme");
-    d.create::<Note>(&mut acme, "create", Record::from_iter([("title", "a")]))
+    d.create_as::<Note>(&mut acme, "create", Record::from_iter([("title", "a")]))
         .await
         .unwrap();
     let mut globex = Context::new(layer.clone());
     globex.set_tenant("globex");
-    d.create::<Note>(&mut globex, "create", Record::from_iter([("title", "b")]))
+    d.create_as::<Note>(&mut globex, "create", Record::from_iter([("title", "b")]))
         .await
         .unwrap();
 
@@ -332,7 +335,7 @@ async fn cross_tenant_opt_in_is_reads_only_writes_still_fail_closed() {
     let mut admin = Context::new(layer.clone());
     admin.allow_cross_tenant();
     let create = d
-        .create::<Note>(&mut admin, "create", Record::from_iter([("title", "x")]))
+        .create_as::<Note>(&mut admin, "create", Record::from_iter([("title", "x")]))
         .await;
     assert!(
         matches!(create, Err(Error::MissingTenant(_))),
@@ -344,7 +347,7 @@ async fn cross_tenant_opt_in_is_reads_only_writes_still_fail_closed() {
     let mut acme = Context::new(layer.clone());
     acme.set_tenant("acme");
     let n = d
-        .create::<Note>(&mut acme, "create", Record::from_iter([("title", "a")]))
+        .create_as::<Note>(&mut acme, "create", Record::from_iter([("title", "a")]))
         .await
         .unwrap();
     let id = n.get("id").unwrap().clone();
@@ -353,7 +356,7 @@ async fn cross_tenant_opt_in_is_reads_only_writes_still_fail_closed() {
     admin2.set_tenant("globex");
     admin2.allow_cross_tenant();
     let upd = d
-        .update::<Note>(
+        .update_as::<Note>(
             &mut admin2,
             "update",
             id,
@@ -505,35 +508,35 @@ async fn read_loaded_resolves_has_many() {
     let layer = Arc::new(InMemoryDataLayer::new());
     let mut ctx = Context::new(layer.clone());
 
-    d.create::<Author>(
+    d.create_as::<Author>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "a1"), ("name", "Ada")]),
     )
     .await
     .unwrap();
-    d.create::<Author>(
+    d.create_as::<Author>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "a2"), ("name", "Bo")]),
     )
     .await
     .unwrap();
-    d.create::<Post>(
+    d.create_as::<Post>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "p1"), ("author_id", "a1"), ("title", "one")]),
     )
     .await
     .unwrap();
-    d.create::<Post>(
+    d.create_as::<Post>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "p2"), ("author_id", "a1"), ("title", "two")]),
     )
     .await
     .unwrap();
-    d.create::<Post>(
+    d.create_as::<Post>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "p3"), ("author_id", "a2"), ("title", "three")]),
@@ -566,28 +569,28 @@ async fn read_filters_by_related_predicate() {
     let layer = Arc::new(InMemoryDataLayer::new());
     let mut ctx = Context::new(layer.clone());
 
-    d.create::<Author>(
+    d.create_as::<Author>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "a1"), ("name", "Ada")]),
     )
     .await
     .unwrap();
-    d.create::<Author>(
+    d.create_as::<Author>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "a2"), ("name", "Bo")]),
     )
     .await
     .unwrap();
-    d.create::<Post>(
+    d.create_as::<Post>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "p1"), ("author_id", "a1"), ("title", "rust")]),
     )
     .await
     .unwrap();
-    d.create::<Post>(
+    d.create_as::<Post>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "p2"), ("author_id", "a2"), ("title", "elixir")]),
@@ -607,14 +610,14 @@ async fn relates_filter_with_empty_match_returns_nothing() {
     let d = domain();
     let layer = Arc::new(InMemoryDataLayer::new());
     let mut ctx = Context::new(layer.clone());
-    d.create::<Author>(
+    d.create_as::<Author>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "a1"), ("name", "Ada")]),
     )
     .await
     .unwrap();
-    d.create::<Post>(
+    d.create_as::<Post>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "p1"), ("author_id", "a1"), ("title", "rust")]),
@@ -646,7 +649,7 @@ async fn cursor_pages_forward_in_sort_order() {
     let layer = Arc::new(InMemoryDataLayer::new());
     let mut ctx = Context::new(layer.clone());
     for id in ["a1", "a2", "a3", "a4"] {
-        d.create::<Author>(
+        d.create_as::<Author>(
             &mut ctx,
             "create",
             Record::from_iter([("id", id), ("name", id)]),
@@ -696,21 +699,21 @@ async fn read_loaded_computes_aggregate_and_computed_field() {
     let layer = Arc::new(InMemoryDataLayer::new());
     let mut ctx = Context::new(layer.clone());
 
-    d.create::<Author>(
+    d.create_as::<Author>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "a1"), ("name", "ada")]),
     )
     .await
     .unwrap();
-    d.create::<Post>(
+    d.create_as::<Post>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "p1"), ("author_id", "a1"), ("title", "x")]),
     )
     .await
     .unwrap();
-    d.create::<Post>(
+    d.create_as::<Post>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "p2"), ("author_id", "a1"), ("title", "y")]),
@@ -912,7 +915,7 @@ async fn change_lambda_runs_in_create() {
     let d = doc_domain();
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
     let doc = d
-        .create::<Doc>(
+        .create_as::<Doc>(
             &mut ctx,
             "create",
             Record::from_iter([("title", "Hello World")]),
@@ -930,11 +933,11 @@ async fn prepare_lambda_scopes_read() {
     let mut a = Record::new();
     a.insert("title", "a");
     a.insert("done", false);
-    d.create::<Doc>(&mut ctx, "create", a).await.unwrap();
+    d.create_as::<Doc>(&mut ctx, "create", a).await.unwrap();
     let mut b = Record::new();
     b.insert("title", "b");
     b.insert("done", true);
-    let done_doc = d.create::<Doc>(&mut ctx, "create", b).await.unwrap();
+    let done_doc = d.create_as::<Doc>(&mut ctx, "create", b).await.unwrap();
 
     let rows = d
         .read_as::<Doc>(&ctx, "read", Query::new("doc"))
@@ -949,7 +952,7 @@ async fn generic_lambda_runs() {
     let d = doc_domain();
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
     let out = d
-        .run::<Doc>(&mut ctx, "shout", Record::from_iter([("msg", "hi there")]))
+        .run_as::<Doc>(&mut ctx, "shout", Record::from_iter([("msg", "hi there")]))
         .await
         .unwrap();
     assert_eq!(out, Value::from("HI THERE"));
@@ -1020,7 +1023,7 @@ async fn trait_object_change_and_validate_run_via_builders() {
     // The trait-object Change ran (tag stamped); the trait-object Validation
     // admitted (name non-blank).
     let w = d
-        .create::<Widget>(&mut ctx, "create", Record::from_iter([("name", "gadget")]))
+        .create_as::<Widget>(&mut ctx, "create", Record::from_iter([("name", "gadget")]))
         .await
         .unwrap();
     assert_eq!(w.get("tag"), Some(&Value::from("stamped")));
@@ -1032,7 +1035,7 @@ async fn trait_object_validation_rejects_via_builder() {
     let d = widget_domain();
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
     let err = d
-        .create::<Widget>(&mut ctx, "create", Record::from_iter([("name", "  ")]))
+        .create_as::<Widget>(&mut ctx, "create", Record::from_iter([("name", "  ")]))
         .await;
     assert!(matches!(err, Err(Error::Invalid { .. })), "got {err:?}");
 }
@@ -1044,7 +1047,7 @@ async fn context_aware_handler_gets_derived_context() {
     ctx.set_actor(Record::from_iter([("name", "ada")]));
     // The handler reads actor + domain off the derived HandlerContext.
     let out = d
-        .run::<Doc>(&mut ctx, "whoami", Record::new())
+        .run_as::<Doc>(&mut ctx, "whoami", Record::new())
         .await
         .unwrap();
     assert_eq!(out, Value::from("ada"));
@@ -1061,7 +1064,7 @@ async fn a_failed_handler_contributes_nothing_to_the_request() {
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
     ctx.set_actor(Record::from_iter([("name", "ada")]));
     let err = d
-        .run::<Doc>(&mut ctx, "whoami", Record::from_iter([("fail", true)]))
+        .run_as::<Doc>(&mut ctx, "whoami", Record::from_iter([("fail", true)]))
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Invalid { .. }), "{err:?}");
@@ -1078,7 +1081,7 @@ async fn a_handler_scratch_value_overwrites_the_same_type_in_the_context() {
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
     ctx.set_actor(Record::from_iter([("name", "ada")]));
     ctx.insert("stale".to_string());
-    d.run::<Doc>(&mut ctx, "whoami", Record::new())
+    d.run_as::<Doc>(&mut ctx, "whoami", Record::new())
         .await
         .unwrap();
     assert_eq!(ctx.get::<String>().map(String::as_str), Some("ada"));
@@ -1091,7 +1094,7 @@ async fn handler_reaches_domain_context_clients() {
     let d = doc_domain_with_client();
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
     let out = d
-        .run::<Doc>(&mut ctx, "whoami", Record::from_iter([("client", true)]))
+        .run_as::<Doc>(&mut ctx, "whoami", Record::from_iter([("client", true)]))
         .await
         .unwrap();
     assert_eq!(out, Value::from("https://api.example"));
@@ -1100,7 +1103,7 @@ async fn handler_reaches_domain_context_clients() {
     let d2 = doc_domain();
     let mut ctx2 = Context::new(Arc::new(InMemoryDataLayer::new()));
     let out2 = d2
-        .run::<Doc>(&mut ctx2, "whoami", Record::from_iter([("client", true)]))
+        .run_as::<Doc>(&mut ctx2, "whoami", Record::from_iter([("client", true)]))
         .await
         .unwrap();
     assert_eq!(out2, Value::from("no-client"));
@@ -1113,7 +1116,7 @@ async fn handler_serializes_its_context() {
     ctx.set_actor(Record::from_iter([("name", "ada")]));
     // The handler returns its serialized context snapshot instead of the name.
     let out = d
-        .run::<Doc>(&mut ctx, "whoami", Record::from_iter([("serialize", true)]))
+        .run_as::<Doc>(&mut ctx, "whoami", Record::from_iter([("serialize", true)]))
         .await
         .unwrap();
     let snapshot = out.as_str().unwrap();
@@ -1203,12 +1206,12 @@ async fn create_rejects_constraint_violation() {
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
     // age out of range
     let err = d
-        .create::<Person>(&mut ctx, "create", person("Ada", 200))
+        .create_as::<Person>(&mut ctx, "create", person("Ada", 200))
         .await;
     assert!(matches!(err, Err(Error::Invalid { .. })));
     // valid create succeeds
     assert!(
-        d.create::<Person>(&mut ctx, "create", person("Ada", 30))
+        d.create_as::<Person>(&mut ctx, "create", person("Ada", 30))
             .await
             .is_ok()
     );
@@ -1220,13 +1223,13 @@ async fn create_enforces_required_and_non_empty() {
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
     // missing required `name`
     assert!(matches!(
-        d.create::<Person>(&mut ctx, "create", Record::from_iter([("age", 20i64)]))
+        d.create_as::<Person>(&mut ctx, "create", Record::from_iter([("age", 20i64)]))
             .await,
         Err(Error::Invalid { .. })
     ));
     // present but blank → NonEmpty fires
     assert!(matches!(
-        d.create::<Person>(&mut ctx, "create", Record::from_iter([("name", "   ")]))
+        d.create_as::<Person>(&mut ctx, "create", Record::from_iter([("name", "   ")]))
             .await,
         Err(Error::Invalid { .. })
     ));
@@ -1241,14 +1244,14 @@ async fn registered_validation_runs_and_reports_the_field() {
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 
     let err = d
-        .create::<Person>(&mut ctx, "create", person("Ada", 200))
+        .create_as::<Person>(&mut ctx, "create", person("Ada", 200))
         .await;
     match err {
         Err(Error::Invalid { field, .. }) => assert_eq!(field.as_deref(), Some("age")),
         other => panic!("expected Invalid{{field:age}}, got {other:?}"),
     }
     assert!(
-        d.create::<Person>(&mut ctx, "create", person("Ada", 30))
+        d.create_as::<Person>(&mut ctx, "create", person("Ada", 30))
             .await
             .is_ok()
     );
@@ -1260,7 +1263,7 @@ async fn update_checks_constraints_on_effective_value() {
     let layer = Arc::new(InMemoryDataLayer::new());
     let mut ctx = Context::new(layer.clone());
     let p = d
-        .create::<Person>(&mut ctx, "create", person("Ada", 30))
+        .create_as::<Person>(&mut ctx, "create", person("Ada", 30))
         .await
         .unwrap();
     let id = p.get("id").unwrap().clone();
@@ -1269,7 +1272,7 @@ async fn update_checks_constraints_on_effective_value() {
     bad.insert("age", -5i64);
     // Updating age to a bad value is rejected; name (from original) still valid.
     assert!(matches!(
-        d.update::<Person>(&mut ctx, "update", id.clone(), bad)
+        d.update_as::<Person>(&mut ctx, "update", id.clone(), bad)
             .await,
         Err(Error::Invalid { .. })
     ));
@@ -1277,7 +1280,7 @@ async fn update_checks_constraints_on_effective_value() {
     let mut good = Record::new();
     good.insert("age", 31i64);
     assert!(
-        d.update::<Person>(&mut ctx, "update", id, good)
+        d.update_as::<Person>(&mut ctx, "update", id, good)
             .await
             .is_ok()
     );
@@ -1389,7 +1392,10 @@ async fn embedded_resource_is_validated_and_defaulted() {
     let mut ok = Record::new();
     ok.insert("name", "Ada");
     ok.insert("address", address("London"));
-    let created = d.create::<Customer>(&mut ctx, "create", ok).await.unwrap();
+    let created = d
+        .create_as::<Customer>(&mut ctx, "create", ok)
+        .await
+        .unwrap();
 
     // The nested default was applied inside the embedded map.
     let addr = created.get("address").and_then(Value::as_map).unwrap();
@@ -1408,7 +1414,7 @@ async fn embedded_required_field_is_enforced() {
     let mut empty_addr = Record::new();
     empty_addr.insert("country", "UK");
     r.insert("address", empty_addr);
-    let err = d.create::<Customer>(&mut ctx, "create", r).await;
+    let err = d.create_as::<Customer>(&mut ctx, "create", r).await;
     assert!(matches!(err, Err(Error::Invalid { message, .. }) if message.contains("address.city")));
 }
 
@@ -1422,7 +1428,7 @@ async fn embedded_constraint_and_wrong_shape_are_caught() {
     blank.insert("name", "Ada");
     blank.insert("address", address("   "));
     assert!(matches!(
-        d.create::<Customer>(&mut ctx, "create", blank).await,
+        d.create_as::<Customer>(&mut ctx, "create", blank).await,
         Err(Error::Invalid { .. })
     ));
 
@@ -1431,7 +1437,7 @@ async fn embedded_constraint_and_wrong_shape_are_caught() {
     wrong.insert("name", "Ada");
     wrong.insert("address", "not-a-map");
     assert!(matches!(
-        d.create::<Customer>(&mut ctx, "create", wrong).await,
+        d.create_as::<Customer>(&mut ctx, "create", wrong).await,
         Err(Error::Invalid { .. })
     ));
 }
@@ -1452,7 +1458,7 @@ async fn embedded_list_validates_each_item() {
     r.insert("name", "Ada");
     r.insert("address", address("London"));
     r.insert("tags", Value::List(vec![good_tag.clone(), bad_tag]));
-    let err = d.create::<Customer>(&mut ctx, "create", r).await;
+    let err = d.create_as::<Customer>(&mut ctx, "create", r).await;
     assert!(
         matches!(err, Err(Error::Invalid { message, .. }) if message.contains("tags[1].label"))
     );
@@ -1462,7 +1468,11 @@ async fn embedded_list_validates_each_item() {
     ok.insert("name", "Bo");
     ok.insert("address", address("Paris"));
     ok.insert("tags", Value::List(vec![good_tag]));
-    assert!(d.create::<Customer>(&mut ctx, "create", ok).await.is_ok());
+    assert!(
+        d.create_as::<Customer>(&mut ctx, "create", ok)
+            .await
+            .is_ok()
+    );
 }
 
 // ── nested & through-relationship loading ────────────────────────────────
@@ -1472,14 +1482,14 @@ async fn nested_load_attaches_grandchild() {
     let layer = Arc::new(InMemoryDataLayer::new());
     let mut ctx = Context::new(layer.clone());
 
-    d.create::<Author>(
+    d.create_as::<Author>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "a1"), ("name", "Ada")]),
     )
     .await
     .unwrap();
-    d.create::<Post>(
+    d.create_as::<Post>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "p1"), ("author_id", "a1"), ("title", "one")]),
@@ -1508,35 +1518,35 @@ async fn many_to_many_loads_through_join() {
     let layer = Arc::new(InMemoryDataLayer::new());
     let mut ctx = Context::new(layer.clone());
 
-    d.create::<Post>(
+    d.create_as::<Post>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "p1"), ("author_id", "a1"), ("title", "t")]),
     )
     .await
     .unwrap();
-    d.create::<Tag>(
+    d.create_as::<Tag>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "t1"), ("label", "rust")]),
     )
     .await
     .unwrap();
-    d.create::<Tag>(
+    d.create_as::<Tag>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "t2"), ("label", "db")]),
     )
     .await
     .unwrap();
-    d.create::<PostTag>(
+    d.create_as::<PostTag>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "j1"), ("post_id", "p1"), ("tag_id", "t1")]),
     )
     .await
     .unwrap();
-    d.create::<PostTag>(
+    d.create_as::<PostTag>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "j2"), ("post_id", "p1"), ("tag_id", "t2")]),
@@ -1569,14 +1579,14 @@ async fn aggregate_pushdown_is_used_when_the_layer_offers_it() {
     let d = domain();
     let mut ctx = Context::new(layer.clone());
 
-    d.create::<Author>(
+    d.create_as::<Author>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "a1"), ("name", "ada")]),
     )
     .await
     .unwrap();
-    d.create::<Post>(
+    d.create_as::<Post>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "p1"), ("author_id", "a1"), ("title", "x")]),
@@ -1630,11 +1640,11 @@ async fn event_handlers_fire_on_commit() {
     ctx.set_tenant("acme");
 
     let n = d
-        .create::<Note>(&mut ctx, "create", Record::from_iter([("title", "a")]))
+        .create_as::<Note>(&mut ctx, "create", Record::from_iter([("title", "a")]))
         .await
         .unwrap();
     let id = n.get("id").unwrap().clone();
-    d.destroy::<Note>(&mut ctx, "destroy", id).await.unwrap();
+    d.destroy_as::<Note>(&mut ctx, "destroy", id).await.unwrap();
 
     let events = recorder.events.lock().unwrap();
     assert_eq!(events.len(), 2);
@@ -1682,7 +1692,7 @@ async fn event_handler_failure_surfaces_but_write_still_stands() {
     ctx.set_tenant("acme");
 
     let created = d
-        .create::<Note>(&mut ctx, "create", Record::from_iter([("title", "a")]))
+        .create_as::<Note>(&mut ctx, "create", Record::from_iter([("title", "a")]))
         .await;
     // The post-commit handler error surfaces to the caller.
     assert!(
@@ -1897,7 +1907,7 @@ async fn action_scoped_policy_forbids_only_that_action() {
     ctx.set_tenant("acme");
 
     let n = d
-        .create::<Note>(&mut ctx, "create", Record::from_iter([("title", "hi")]))
+        .create_as::<Note>(&mut ctx, "create", Record::from_iter([("title", "hi")]))
         .await
         .unwrap();
     let id = n.get("id").unwrap().clone();
@@ -1910,7 +1920,7 @@ async fn action_scoped_policy_forbids_only_that_action() {
             .len(),
         1
     );
-    let err = d.destroy::<Note>(&mut ctx, "destroy", id).await;
+    let err = d.destroy_as::<Note>(&mut ctx, "destroy", id).await;
     assert!(
         matches!(err, Err(Error::Forbidden(_))),
         "destroy should be forbidden, got {err:?}"
@@ -1924,7 +1934,7 @@ async fn attribute_policy_redacts_and_reports() {
 
     let mut writer = Context::new(layer.clone());
     writer.set_tenant("acme");
-    d.create::<Note>(
+    d.create_as::<Note>(
         &mut writer,
         "create",
         Record::from_iter([("title", "secret")]),
@@ -2012,7 +2022,7 @@ async fn field_write_veto_aborts_the_whole_write() {
     let mut anon = Context::new(layer.clone());
     anon.set_tenant("acme");
     let err = d
-        .create::<Note>(&mut anon, "create", Record::from_iter([("title", "hi")]))
+        .create_as::<Note>(&mut anon, "create", Record::from_iter([("title", "hi")]))
         .await;
     assert!(matches!(err, Err(Error::Forbidden(_))), "got {err:?}");
 
@@ -2038,7 +2048,7 @@ async fn field_write_allowed_for_permitted_actor() {
     admin.set_actor(Record::from_iter([("role", "admin")]));
 
     let n = d
-        .create::<Note>(&mut admin, "create", Record::from_iter([("title", "hi")]))
+        .create_as::<Note>(&mut admin, "create", Record::from_iter([("title", "hi")]))
         .await
         .unwrap();
     assert_eq!(n.get("title"), Some(&Value::from("hi")));
@@ -2054,7 +2064,7 @@ async fn write_not_touching_a_gated_field_is_unaffected() {
     let mut anon = Context::new(layer.clone());
     anon.set_tenant("acme");
     let n = d
-        .create::<Note>(&mut anon, "create", Record::new())
+        .create_as::<Note>(&mut anon, "create", Record::new())
         .await
         .unwrap();
     // The tenant discriminator was still stamped by the domain...
@@ -2087,7 +2097,7 @@ async fn domain_stamped_field_is_not_gated() {
     let mut anon = Context::new(layer.clone());
     anon.set_tenant("acme");
     let n = d
-        .create::<Note>(&mut anon, "create", Record::new())
+        .create_as::<Note>(&mut anon, "create", Record::new())
         .await
         .unwrap();
     assert_eq!(n.get("org_id"), Some(&Value::from("acme")));
@@ -2096,7 +2106,7 @@ async fn domain_stamped_field_is_not_gated() {
     let mut anon2 = Context::new(layer.clone());
     anon2.set_tenant("acme");
     let err = d
-        .create::<Note>(
+        .create_as::<Note>(
             &mut anon2,
             "create",
             Record::from_iter([("org_id", "acme")]),
@@ -2116,7 +2126,7 @@ async fn field_write_gate_denies_before_persist_on_update() {
     admin.set_tenant("acme");
     admin.set_actor(Record::from_iter([("role", "admin")]));
     let n = d
-        .create::<Note>(&mut admin, "create", Record::from_iter([("title", "orig")]))
+        .create_as::<Note>(&mut admin, "create", Record::from_iter([("title", "orig")]))
         .await
         .unwrap();
     let id = n.get("id").unwrap().clone();
@@ -2124,7 +2134,7 @@ async fn field_write_gate_denies_before_persist_on_update() {
     let mut anon = Context::new(layer.clone());
     anon.set_tenant("acme");
     let err = d
-        .update::<Note>(
+        .update_as::<Note>(
             &mut anon,
             "update",
             id.clone(),
@@ -2193,12 +2203,12 @@ async fn metrics_records_one_sample_per_action_with_outcome() {
 
     // A committed create...
     let n = d
-        .create::<Note>(&mut ctx, "create", Record::from_iter([("title", "x")]))
+        .create_as::<Note>(&mut ctx, "create", Record::from_iter([("title", "x")]))
         .await
         .unwrap();
     let id = n.get("id").unwrap().clone();
     // ...and a denied destroy.
-    let _ = d.destroy::<Note>(&mut ctx, "destroy", id).await;
+    let _ = d.destroy_as::<Note>(&mut ctx, "destroy", id).await;
 
     let samples = recorder.samples.lock().unwrap();
     assert_eq!(samples.len(), 2, "one sample per action");
@@ -2238,7 +2248,7 @@ async fn metrics_classifies_a_non_authz_failure_as_errored() {
     // A tenant-scoped create with no tenant set → MissingTenant (not a denial).
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
     let err = d
-        .create::<Note>(&mut ctx, "create", Record::from_iter([("title", "x")]))
+        .create_as::<Note>(&mut ctx, "create", Record::from_iter([("title", "x")]))
         .await;
     assert!(matches!(err, Err(Error::MissingTenant(_))));
     assert_eq!(*last.0.lock().unwrap(), Some(Outcome::Errored));
@@ -2316,7 +2326,7 @@ async fn explain_matches_the_live_gate_for_a_denied_action() {
     let mut ctx = Context::new(layer.clone());
     ctx.set_tenant("acme");
     let n = d
-        .create::<Note>(&mut ctx, "create", Record::from_iter([("title", "x")]))
+        .create_as::<Note>(&mut ctx, "create", Record::from_iter([("title", "x")]))
         .await
         .unwrap();
     let id = n.get("id").unwrap().clone();
@@ -2325,7 +2335,7 @@ async fn explain_matches_the_live_gate_for_a_denied_action() {
         .explain_write::<Note>(&ctx, "destroy", Record::new())
         .await
         .unwrap();
-    let live = d.destroy::<Note>(&mut ctx, "destroy", id).await;
+    let live = d.destroy_as::<Note>(&mut ctx, "destroy", id).await;
     assert!(!ex.is_allowed());
     assert!(matches!(live, Err(Error::Forbidden(_))));
 }
@@ -2363,14 +2373,14 @@ fn loaded_policed_domain(policies: PolicySet) -> Domain {
 
 async fn seed_author_with_posts(d: &Domain, layer: Arc<InMemoryDataLayer>) {
     let mut ctx = Context::new(layer);
-    d.create::<Author>(
+    d.create_as::<Author>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "a1"), ("name", "Ada")]),
     )
     .await
     .unwrap();
-    d.create::<Post>(
+    d.create_as::<Post>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "p1"), ("author_id", "a1"), ("title", "secret")]),
@@ -2553,7 +2563,7 @@ async fn empty_policy_set_denies_by_default() {
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 
     let create = d
-        .create::<Person>(&mut ctx, "create", person("Ada", 30))
+        .create_as::<Person>(&mut ctx, "create", person("Ada", 30))
         .await;
     assert!(matches!(create, Err(Error::Forbidden(_))), "got {create:?}");
     let read = d
@@ -2622,7 +2632,7 @@ async fn denied_action_never_reaches_extensions() {
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 
     let write = d
-        .create::<Person>(&mut ctx, "create", person("Ada", 30))
+        .create_as::<Person>(&mut ctx, "create", person("Ada", 30))
         .await;
     assert!(matches!(write, Err(Error::Forbidden(_))));
     let read = d
@@ -2657,7 +2667,7 @@ async fn on_denied_fires_for_denied_actions_only() {
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 
     let write = denying
-        .create::<Person>(&mut ctx, "create", person("Ada", 30))
+        .create_as::<Person>(&mut ctx, "create", person("Ada", 30))
         .await;
     assert!(matches!(write, Err(Error::Forbidden(_))));
     // The executor called `on_denied` at the authorize site — the one place a
@@ -2680,7 +2690,7 @@ async fn on_denied_fires_for_denied_actions_only() {
     );
     let mut ctx2 = Context::new(Arc::new(InMemoryDataLayer::new()));
     allowing
-        .create::<Person>(&mut ctx2, "create", person("Bo", 30))
+        .create_as::<Person>(&mut ctx2, "create", person("Bo", 30))
         .await
         .unwrap();
     assert!(
@@ -2709,7 +2719,7 @@ async fn unauthorized_caller_never_learns_constraint_validity() {
     );
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
     let err = d
-        .create::<Person>(&mut ctx, "create", person("Ada", 200))
+        .create_as::<Person>(&mut ctx, "create", person("Ada", 200))
         .await;
     assert!(matches!(err, Err(Error::Forbidden(_))), "got {err:?}");
 }
@@ -2776,7 +2786,7 @@ async fn aggregate_pushdown_is_authorized_like_a_destination_read() {
     let seed_domain = loaded_policed_domain(PolicySet::permissive());
     let mut seed_ctx = Context::new(layer.clone());
     seed_domain
-        .create::<Author>(
+        .create_as::<Author>(
             &mut seed_ctx,
             "create",
             Record::from_iter([("id", "a1"), ("name", "Ada")]),
@@ -2784,7 +2794,7 @@ async fn aggregate_pushdown_is_authorized_like_a_destination_read() {
         .await
         .unwrap();
     seed_domain
-        .create::<Post>(
+        .create_as::<Post>(
             &mut seed_ctx,
             "create",
             Record::from_iter([("id", "p1"), ("author_id", "a1"), ("title", "x")]),
@@ -2815,7 +2825,7 @@ async fn params_alone_do_not_filter() {
     let d = domain();
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
     for (id, name) in [("a1", "Ada"), ("a2", "Bo")] {
-        d.create::<Author>(
+        d.create_as::<Author>(
             &mut ctx,
             "create",
             Record::from_iter([("id", id), ("name", name)]),
@@ -2950,7 +2960,7 @@ async fn client_backend_failure_fails_closed_with_policy_error() {
     ctx.set_tenant("acme");
 
     let err = d
-        .create::<Note>(&mut ctx, "create", Record::from_iter([("title", "x")]))
+        .create_as::<Note>(&mut ctx, "create", Record::from_iter([("title", "x")]))
         .await;
     assert!(
         matches!(err, Err(Error::PolicyError(_))),
@@ -2997,7 +3007,7 @@ async fn field_only_policy_does_not_admit_operations() {
     // The field policy matches `person` but abstains on the write, so under
     // default-deny the create is still forbidden — adding it did not widen.
     let err = d
-        .create::<Person>(&mut ctx, "create", person("Ada", 30))
+        .create_as::<Person>(&mut ctx, "create", person("Ada", 30))
         .await;
     assert!(matches!(err, Err(Error::Forbidden(_))), "got {err:?}");
 }
@@ -3025,7 +3035,7 @@ async fn affirmative_allow_plus_abstaining_policy_allows() {
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 
     let created = d
-        .create::<Person>(&mut ctx, "create", person("Ada", 30))
+        .create_as::<Person>(&mut ctx, "create", person("Ada", 30))
         .await;
     assert!(
         created.is_ok(),
@@ -3071,7 +3081,7 @@ async fn affirmative_allow_plus_forbid_is_forbidden() {
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 
     let err = d
-        .create::<Person>(&mut ctx, "create", person("Ada", 30))
+        .create_as::<Person>(&mut ctx, "create", person("Ada", 30))
         .await;
     assert!(
         matches!(err, Err(Error::Forbidden(_))),
@@ -3100,7 +3110,7 @@ async fn permissive_with_only_abstentions_allows() {
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 
     let created = d
-        .create::<Person>(&mut ctx, "create", person("Ada", 30))
+        .create_as::<Person>(&mut ctx, "create", person("Ada", 30))
         .await;
     assert!(
         created.is_ok(),
@@ -3154,7 +3164,9 @@ async fn attribute_visibility_unchanged_by_affirmative_semantics() {
     rec.insert("id", "m1");
     rec.insert("name", "Ada");
     rec.insert("age", 30i64);
-    d.create::<Member>(&mut ctx, "create", rec).await.unwrap();
+    d.create_as::<Member>(&mut ctx, "create", rec)
+        .await
+        .unwrap();
     let out = d
         .read_authorized::<Member>(&ctx, "read", Query::new("member"))
         .await
@@ -3349,7 +3361,7 @@ impl Extension for FailAfter {
     async fn after_action(
         &self,
         _cs: &Changeset,
-        _result: &mut crate::action::ActionResult,
+        _result: &mut crate::action::ActionOutcome,
     ) -> Result<()> {
         Err(Error::invalid("after_action boom"))
     }
@@ -3375,7 +3387,7 @@ async fn transactional_after_action_failure_rolls_back() {
     let mut ctx = Context::new(store.clone());
 
     let err = d
-        .create::<Doc>(&mut ctx, "create", Record::from_iter([("title", "x")]))
+        .create_as::<Doc>(&mut ctx, "create", Record::from_iter([("title", "x")]))
         .await;
     assert!(matches!(err, Err(Error::Invalid { .. })), "got {err:?}");
     // Nothing committed — the write was rolled back.
@@ -3389,7 +3401,7 @@ async fn transactional_success_commits() {
     let d = txn_domain(vec![]);
     let mut ctx = Context::new(store.clone());
 
-    d.create::<Doc>(&mut ctx, "create", Record::from_iter([("title", "x")]))
+    d.create_as::<Doc>(&mut ctx, "create", Record::from_iter([("title", "x")]))
         .await
         .unwrap();
     assert_eq!(store.committed_count("doc"), 1, "row must be committed");
@@ -3413,7 +3425,7 @@ async fn transactional_event_failure_still_commits() {
     let mut ctx = Context::new(store.clone());
 
     let created = d
-        .create::<Doc>(&mut ctx, "create", Record::from_iter([("title", "x")]))
+        .create_as::<Doc>(&mut ctx, "create", Record::from_iter([("title", "x")]))
         .await;
     assert!(
         matches!(created, Err(Error::Invalid { .. })),
@@ -3444,7 +3456,7 @@ async fn transactional_denial_opens_no_transaction() {
     let mut ctx = Context::new(store.clone());
 
     let err = d
-        .create::<Doc>(&mut ctx, "create", Record::from_iter([("title", "x")]))
+        .create_as::<Doc>(&mut ctx, "create", Record::from_iter([("title", "x")]))
         .await;
     assert!(matches!(err, Err(Error::Forbidden(_))), "got {err:?}");
     assert_eq!(store.committed_count("doc"), 0);
@@ -3468,7 +3480,7 @@ async fn non_transactional_store_is_unaffected() {
     let mut ctx = Context::new(layer.clone());
 
     let err = d
-        .create::<Widget>(&mut ctx, "create", Record::from_iter([("name", "w")]))
+        .create_as::<Widget>(&mut ctx, "create", Record::from_iter([("name", "w")]))
         .await;
     assert!(matches!(err, Err(Error::Invalid { .. })), "got {err:?}");
     // No transaction seam → the row stands despite the after_action failure.
@@ -3515,7 +3527,7 @@ async fn empty_string_primary_key_is_stamped_like_an_absent_one() {
     // a `String` primary key sends. It must be treated as "not supplied" and
     // replaced with a generated id — not persisted as a row keyed on "".
     let created = d
-        .create::<Memo>(
+        .create_as::<Memo>(
             &mut ctx,
             "create",
             Record::from_iter([("id", ""), ("body", "hi")]),
@@ -3536,7 +3548,7 @@ async fn a_supplied_primary_key_is_kept() {
 
     // A non-empty id the caller supplies is honoured verbatim.
     let created = d
-        .create::<Memo>(
+        .create_as::<Memo>(
             &mut ctx,
             "create",
             Record::from_iter([("id", "chosen"), ("body", "hi")]),
@@ -3546,32 +3558,33 @@ async fn a_supplied_primary_key_is_kept() {
     assert_eq!(created.get("id").and_then(Value::as_str), Some("chosen"));
 }
 
-// ── the `bind` handle: same pipeline, plumbing threaded once ──────────────
+// ── the typed verbs: create / update / destroy / read ────────────────────
 
 #[tokio::test]
-async fn bound_handle_round_trips_a_record() {
+async fn typed_verbs_round_trip_a_record() {
     let d = memo_domain();
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
-    let mut memos = d.bind(&mut ctx);
 
-    let created = memos
-        .create::<Memo>(Record::from_iter([("body", "hi")]))
+    let created = d
+        .create::<Memo>(&mut ctx, Record::from_iter([("body", "hi")]))
         .await
         .unwrap();
     let id = created.get("id").cloned().unwrap();
 
-    let got = memos.get::<Memo>(id).await.unwrap().expect("row present");
-    assert_eq!(got.get("body").and_then(Value::as_str), Some("hi"));
+    let got = d.read::<Memo>(&ctx).get(id.clone()).await.unwrap();
+    assert_eq!(
+        got.and_then(|r| r.get("body").cloned()),
+        Some(Value::from("hi"))
+    );
 }
 
 #[tokio::test]
-async fn bound_get_fails_closed_under_default_deny() {
+async fn typed_get_fails_closed_under_default_deny() {
     // Seed under a permissive domain…
     let permissive = memo_domain();
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
     let id = permissive
-        .bind(&mut ctx)
-        .create::<Memo>(Record::from_iter([("body", "hi")]))
+        .create::<Memo>(&mut ctx, Record::from_iter([("body", "hi")]))
         .await
         .unwrap()
         .get("id")
@@ -3579,13 +3592,66 @@ async fn bound_get_fails_closed_under_default_deny() {
         .unwrap();
 
     // …then read through a default-deny domain over the same store: Forbidden,
-    // never the row. The bound handle rides the same authorized read path.
+    // never the row.
     let denied = Domain::builder().register::<Memo>().build(); // no permissive()
-    let err = denied.bind(&mut ctx).get::<Memo>(id).await.unwrap_err();
+    let err = denied.read::<Memo>(&ctx).get(id).await.unwrap_err();
     assert!(
         matches!(err, Error::Forbidden(_)),
         "expected Forbidden, got {err:?}"
     );
+}
+
+/// A resource whose write actions are not called `create` / `update` /
+/// `destroy`: the typed verbs find them by kind.
+struct Ledger;
+impl Resource for Ledger {
+    const NAME: &'static str = "ledger";
+    type Data = Record;
+    fn attributes() -> Vec<Attribute> {
+        vec![
+            Attribute::scalar::<String>("id"),
+            Attribute::scalar::<i64>("amount"),
+        ]
+    }
+    fn actions() -> Vec<ActionDef> {
+        vec![
+            ActionDef::create("record_entry"),
+            ActionDef::update("correct_entry"),
+            ActionDef::destroy("void_entry"),
+            ActionDef::read("entries"),
+        ]
+    }
+}
+
+#[tokio::test]
+async fn typed_verbs_pick_the_declared_action_of_each_kind() {
+    let d = Domain::builder().register::<Ledger>().permissive().build();
+    let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
+
+    let row = d
+        .create::<Ledger>(&mut ctx, Record::from_iter([("amount", 5i64)]))
+        .await
+        .unwrap();
+    let id = row.get("id").cloned().unwrap();
+    let row = d
+        .update::<Ledger>(&mut ctx, id.clone(), Record::from_iter([("amount", 7i64)]))
+        .await
+        .unwrap();
+    assert_eq!(row.get("amount"), Some(&Value::Int(7)));
+    d.destroy::<Ledger>(&mut ctx, id.clone()).await.unwrap();
+    assert!(d.read::<Ledger>(&ctx).get(id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_typed_verb_without_a_matching_action_is_unknown() {
+    // `Memo` declares no update action.
+    let d = memo_domain();
+    let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
+    let err = d
+        .update::<Memo>(&mut ctx, "x", Record::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::UnknownAction { .. }), "{err:?}");
 }
 
 // ── the row bound: every read is bounded, and never silently truncated ───
@@ -3672,7 +3738,7 @@ async fn seed_authors(
     n: usize,
 ) {
     for i in 0..n {
-        d.create::<Author>(
+        d.create_as::<Author>(
             ctx,
             "create",
             Record::from_iter([
@@ -3834,7 +3900,7 @@ async fn a_relationship_load_is_bounded_too() {
     let d = bounded_domain(Some(2));
     let layer = Arc::new(LimitSpyLayer::new());
     let mut ctx = Context::new(layer.clone());
-    d.create::<Author>(
+    d.create_as::<Author>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "a1"), ("name", "Ada")]),
@@ -3842,7 +3908,7 @@ async fn a_relationship_load_is_bounded_too() {
     .await
     .unwrap();
     for i in 0..3 {
-        d.create::<Post>(
+        d.create_as::<Post>(
             &mut ctx,
             "create",
             Record::from_iter([
@@ -3941,7 +4007,7 @@ async fn create_many<R: Resource>(
     ctx: &mut Context<impl Store>,
     rows: Vec<Record>,
 ) -> Result<Vec<Record>> {
-    d.handle_action::<R>(ctx, "create", ActionInput::create_many_records(rows))
+    d.run::<R>(ctx, "create", ActionInput::create_many(rows))
         .await?
         .into_records()
 }
@@ -4226,7 +4292,7 @@ async fn a_staged_event_commits_with_the_row() {
     let d = outbox_domain(outbox.clone());
     let mut ctx = Context::new(store.clone());
 
-    d.create::<Doc>(
+    d.create_as::<Doc>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "d1"), ("title", "one")]),
@@ -4257,7 +4323,7 @@ async fn a_failed_staging_rolls_the_write_back() {
     let mut ctx = Context::new(store.clone());
 
     let err = d
-        .create::<Doc>(
+        .create_as::<Doc>(
             &mut ctx,
             "create",
             Record::from_iter([("id", "d1"), ("title", "one")]),
@@ -4297,7 +4363,7 @@ async fn staging_without_a_transaction_is_refused_not_skipped() {
     let mut ctx = Context::new(layer.clone());
 
     let err = d
-        .create::<Doc>(
+        .create_as::<Doc>(
             &mut ctx,
             "create",
             Record::from_iter([("id", "d1"), ("title", "one")]),
@@ -4333,7 +4399,7 @@ async fn a_handler_that_does_not_stage_is_unaffected() {
     );
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 
-    d.create::<Doc>(
+    d.create_as::<Doc>(
         &mut ctx,
         "create",
         Record::from_iter([("id", "d1"), ("title", "one")]),
@@ -4846,7 +4912,7 @@ async fn seeded_acct() -> (Domain, Context<Arc<InMemoryDataLayer>>) {
 async fn a_versioned_update_bumps_the_version() {
     let (d, mut ctx) = seeded_acct().await;
     let row = d
-        .update::<Acct>(
+        .update_as::<Acct>(
             &mut ctx,
             "update",
             Value::from("a1"),
@@ -4866,7 +4932,7 @@ async fn a_stale_update_is_refused_instead_of_clobbering() {
     let (d, mut ctx) = seeded_acct().await;
 
     // Writer A commits, moving the row to version 2.
-    d.update::<Acct>(
+    d.update_as::<Acct>(
         &mut ctx,
         "update",
         Value::from("a1"),
@@ -4877,7 +4943,7 @@ async fn a_stale_update_is_refused_instead_of_clobbering() {
 
     // Writer B still holds version 1 — the update it never saw.
     let err = d
-        .update::<Acct>(
+        .update_as::<Acct>(
             &mut ctx,
             "update",
             Value::from("a1"),
@@ -4899,7 +4965,7 @@ async fn a_versioned_update_without_a_version_is_refused() {
     // unchecked write is the very thing this resource opted out of.
     let (d, mut ctx) = seeded_acct().await;
     let err = d
-        .update::<Acct>(
+        .update_as::<Acct>(
             &mut ctx,
             "update",
             Value::from("a1"),
@@ -4915,7 +4981,7 @@ async fn a_versioned_update_without_a_version_is_refused() {
 async fn a_non_integer_version_is_refused() {
     let (d, mut ctx) = seeded_acct().await;
     let err = d
-        .update::<Acct>(
+        .update_as::<Acct>(
             &mut ctx,
             "update",
             Value::from("a1"),
@@ -4932,7 +4998,7 @@ async fn the_caller_cannot_forge_the_next_version() {
     // domain's to stamp. A caller trying to set it directly must not win.
     let (d, mut ctx) = seeded_acct().await;
     let row = d
-        .update::<Acct>(
+        .update_as::<Acct>(
             &mut ctx,
             "update",
             Value::from("a1"),
@@ -4986,7 +5052,7 @@ async fn an_unversioned_resource_updates_unconditionally() {
     let mut ctx = Context::new(layer);
     // No version param supplied, and the update simply lands.
     let row = d
-        .update::<Plain>(
+        .update_as::<Plain>(
             &mut ctx,
             "update",
             Value::from("p1"),
@@ -5038,7 +5104,7 @@ async fn a_layer_that_cannot_do_conditional_writes_declines_loudly() {
         .unwrap();
     let mut ctx = Context::new(layer);
     let err = d
-        .update::<Acct>(
+        .update_as::<Acct>(
             &mut ctx,
             "update",
             Value::from("a1"),
@@ -5121,7 +5187,7 @@ async fn a_create_seeds_the_initial_version() {
     let d = acct_domain();
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
     let created = d
-        .create::<Acct>(
+        .create_as::<Acct>(
             &mut ctx,
             "create",
             Record::from_iter([("id", Value::from("n1")), ("balance", Value::Int(10))]),
@@ -5133,7 +5199,7 @@ async fn a_create_seeds_the_initial_version() {
 
     // And the row is immediately updatable at that version.
     let updated = d
-        .update::<Acct>(
+        .update_as::<Acct>(
             &mut ctx,
             "update",
             Value::from("n1"),
@@ -5499,10 +5565,10 @@ async fn a_create_action_refuses_update_and_destroy_input() {
     let mut ctx = Context::new(layer.clone());
 
     let made = d
-        .handle_action::<Gated>(
+        .run::<Gated>(
             &mut ctx,
             "create",
-            ActionInput::create_record(Record::from_iter([("title", "keep")])),
+            ActionInput::create(Record::from_iter([("title", "keep")])),
         )
         .await
         .unwrap()
@@ -5511,15 +5577,15 @@ async fn a_create_action_refuses_update_and_destroy_input() {
     let id = made.get("id").cloned().unwrap();
 
     let destroy = d
-        .handle_action::<Gated>(&mut ctx, "create", ActionInput::destroy(id.clone()))
+        .run::<Gated>(&mut ctx, "create", ActionInput::destroy(id.clone()))
         .await;
     assert!(matches!(destroy, Err(Error::Invalid { .. })), "{destroy:?}");
 
     let update = d
-        .handle_action::<Gated>(
+        .run::<Gated>(
             &mut ctx,
             "create",
-            ActionInput::update_record(id.clone(), Record::from_iter([("title", "changed")])),
+            ActionInput::update(id.clone(), Record::from_iter([("title", "changed")])),
         )
         .await;
     assert!(matches!(update, Err(Error::Invalid { .. })), "{update:?}");
@@ -5534,19 +5600,19 @@ async fn update_and_destroy_actions_refuse_other_shapes() {
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 
     let create_on_update = d
-        .handle_action::<Gated>(
+        .run::<Gated>(
             &mut ctx,
             "update",
-            ActionInput::create_record(Record::from_iter([("title", "x")])),
+            ActionInput::create(Record::from_iter([("title", "x")])),
         )
         .await;
     assert!(matches!(create_on_update, Err(Error::Invalid { .. })));
 
     let update_on_destroy = d
-        .handle_action::<Gated>(
+        .run::<Gated>(
             &mut ctx,
             "destroy",
-            ActionInput::update_record("1", Record::from_iter([("title", "x")])),
+            ActionInput::update("1", Record::from_iter([("title", "x")])),
         )
         .await;
     assert!(matches!(update_on_destroy, Err(Error::Invalid { .. })));
@@ -5576,24 +5642,24 @@ async fn changesets_carry_the_declared_operation() {
         .build();
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
     let made = d
-        .handle_action::<Gated>(
+        .run::<Gated>(
             &mut ctx,
             "create",
-            ActionInput::create_record(Record::from_iter([("title", "a")])),
+            ActionInput::create(Record::from_iter([("title", "a")])),
         )
         .await
         .unwrap()
         .into_record()
         .unwrap();
     let id = made.get("id").cloned().unwrap();
-    d.handle_action::<Gated>(
+    d.run::<Gated>(
         &mut ctx,
         "update",
-        ActionInput::update_record(id.clone(), Record::from_iter([("title", "b")])),
+        ActionInput::update(id.clone(), Record::from_iter([("title", "b")])),
     )
     .await
     .unwrap();
-    d.handle_action::<Gated>(&mut ctx, "destroy", ActionInput::destroy(id))
+    d.run::<Gated>(&mut ctx, "destroy", ActionInput::destroy(id))
         .await
         .unwrap();
 
@@ -5634,10 +5700,10 @@ async fn a_policy_sees_the_operation_and_the_original_row() {
 
     let mut alice = Context::new(layer.clone()).with_actor(Record::from_iter([("id", "alice")]));
     let row = d
-        .handle_action::<Gated>(
+        .run::<Gated>(
             &mut alice,
             "create",
-            ActionInput::create_record(Record::from_iter([("title", "alice")])),
+            ActionInput::create(Record::from_iter([("title", "alice")])),
         )
         .await
         .unwrap()
@@ -5647,11 +5713,11 @@ async fn a_policy_sees_the_operation_and_the_original_row() {
 
     let mut bob = Context::new(layer.clone()).with_actor(Record::from_iter([("id", "bob")]));
     let denied = d
-        .handle_action::<Gated>(&mut bob, "destroy", ActionInput::destroy(id.clone()))
+        .run::<Gated>(&mut bob, "destroy", ActionInput::destroy(id.clone()))
         .await;
     assert!(matches!(denied, Err(Error::Forbidden(_))), "{denied:?}");
 
-    d.handle_action::<Gated>(&mut alice, "destroy", ActionInput::destroy(id))
+    d.run::<Gated>(&mut alice, "destroy", ActionInput::destroy(id))
         .await
         .unwrap();
 }
@@ -5726,11 +5792,11 @@ async fn a_relationship_filter_does_not_see_other_tenants() {
     let mut acme = Context::new(layer.clone()).with_tenant("acme");
     let mut globex = Context::new(layer.clone()).with_tenant("globex");
 
-    d.create::<Team>(&mut acme, "create", Record::from_iter([("id", "t1")]))
+    d.create_as::<Team>(&mut acme, "create", Record::from_iter([("id", "t1")]))
         .await
         .unwrap();
     // A globex member pointing at acme's team id.
-    d.create::<TeamMember>(
+    d.create_as::<TeamMember>(
         &mut globex,
         "create",
         Record::from_iter([("id", "m1"), ("team_id", "t1"), ("role", "spy")]),
@@ -5751,7 +5817,7 @@ async fn related_filters_compose_with_other_predicates() {
     let d = domain();
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
     for (id, name) in [("a1", "Ada"), ("a2", "Bo"), ("a3", "Cy")] {
-        d.create::<Author>(
+        d.create_as::<Author>(
             &mut ctx,
             "create",
             Record::from_iter([("id", id), ("name", name)]),
@@ -5764,7 +5830,7 @@ async fn related_filters_compose_with_other_predicates() {
         ("p2", "a2", "rust"),
         ("p3", "a3", "go"),
     ] {
-        d.create::<Post>(
+        d.create_as::<Post>(
             &mut ctx,
             "create",
             Record::from_iter([("id", id), ("author_id", author), ("title", title)]),
@@ -5816,7 +5882,7 @@ async fn a_layer_ignoring_the_tenant_predicate_fails_the_read() {
     let d = domain();
     let layer = Arc::new(IgnoresFilter(InMemoryDataLayer::new()));
     let mut globex = Context::new(layer.clone()).with_tenant("globex");
-    d.create::<Note>(
+    d.create_as::<Note>(
         &mut globex,
         "create",
         Record::from_iter([("title", "secret")]),
@@ -5852,11 +5918,11 @@ async fn a_relationship_load_does_not_cross_tenants() {
     let layer = Arc::new(InMemoryDataLayer::new());
     let mut acme = Context::new(layer.clone()).with_tenant("acme");
     let mut globex = Context::new(layer.clone()).with_tenant("globex");
-    d.create::<Team>(&mut acme, "create", Record::from_iter([("id", "t1")]))
+    d.create_as::<Team>(&mut acme, "create", Record::from_iter([("id", "t1")]))
         .await
         .unwrap();
     for (id, ctx) in [("m-acme", &mut acme), ("m-globex", &mut globex)] {
-        d.create::<TeamMember>(
+        d.create_as::<TeamMember>(
             ctx,
             "create",
             Record::from_iter([("id", id), ("team_id", "t1"), ("role", "dev")]),

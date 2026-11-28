@@ -33,7 +33,7 @@ the rows to `DataLayer::create_many` in one call (whose default implementation
 loops, so every existing layer already satisfies it). The two passes are
 deliberately separate: nothing reaches the layer until every row has been
 authorized, so one denied row persists none of the batch. Batch size is bounded
-by `DomainConfig::max_batch` (`DEFAULT_MAX_BATCH` = 1,000), checked before a
+by `DomainBuilder::max_batch` (`DEFAULT_MAX_BATCH` = 1,000), checked before a
 single row is staged.
 
 **Transactions are an optional seam.** A `Store` may implement
@@ -311,7 +311,7 @@ flowchart TB
   subgraph app["Application layer — your code"]
     direction LR
     HTTP["HTTP / CLI / jobs"]
-    TYPED["typed methods<br/>Todo::create · complete<br/>(derive-generated)"]
+    TYPED["typed verbs<br/>domain.create::&lt;Todo&gt; · read · run"]
   end
 
   subgraph dl["Domain layer — ash-domain"]
@@ -371,7 +371,7 @@ subset of the machinery, so they are drawn separately rather than merged.
 flowchart TB
   subgraph build["Built once · Send + Sync · shared across threads"]
     direction TB
-    CFG["DomainConfig<br/>resources · extensions · policies<br/>event_handlers · clock · id_generator"]
+    CFG["DomainBuilder<br/>resources · extensions · policies<br/>event_handlers · clock · id_generator"]
     DC["DomainContext<br/>shared clients (by type)<br/>http · cache · pools"]
     DOM(["Domain<br/>registry + executor"])
     CFG --> DOM
@@ -379,7 +379,7 @@ flowchart TB
   end
 
   CTX["Context&lt;B&gt;<br/>actor · tenant · id · meta<br/>backend B · extensions"]
-  CALL{{"domain.handle_action(name, ActionInput)<br/>one entry point · dispatch by ActionKind + input shape<br/>→ ActionOutcome (raw Records)"}}
+  CALL{{"domain.run(name, ActionInput)<br/>one entry point · dispatch by ActionKind + input shape<br/>→ ActionOutcome (raw Records)"}}
   DOM --> CALL
   CTX --> CALL
 
@@ -437,7 +437,7 @@ flowchart TB
 Notes on the paths:
 
 - **One entry point, dispatched by kind.** Every action runs through
-  `domain.handle_action::<R>(&mut ctx, name, input)`. The action is resolved by
+  `domain.run::<R>(&mut ctx, name, input)`. The action is resolved by
   name, and its declared `ActionKind` selects the path: `Create`, `Update`,
   `Destroy`, `Read`, or `Generic` (the handler). The [`ActionInput`] must have the
   shape that kind expects — params for a create, id + params for an update, an
@@ -445,11 +445,11 @@ Notes on the paths:
   before anything runs, so an action can never perform an operation other than
   the one it declares. The result is an `ActionOutcome` carrying raw
   `Record`s (`Record` / `Records` / `Value` / `Unit`); project it into the
-  resource's typed `Data` with `.into_data()` / `.into_data_vec()`. The
-  `#[derive(Resource)]` typed methods (`Todo::create`, `complete`, …) are thin,
-  compile-checked wrappers over this one call — the name baked in, the outcome
-  projected back — so there is exactly one execution surface underneath. The
-  erased read arm resolves no `load`/`aggregates`/`computed` and **rejects** a
+  resource's typed `Data` with `.into_data()` / `.into_data_vec()`. The typed
+  verbs `domain.create::<R>` / `update` / `destroy` are thin wrappers over this
+  one call — they run the first action of their kind the resource declares and
+  project the outcome back — so there is exactly one execution surface
+  underneath. The erased read arm resolves no `load`/`aggregates`/`computed` and **rejects** a
   query carrying them (`Error::Invalid`, never a silent drop); build its input
   with `Filter`, which cannot carry them.
 - **Reads have a typed, composable front door: the `Domain::read::<R>(&ctx)`
@@ -458,9 +458,7 @@ Notes on the paths:
   path), and tracks *loads* and *report* in its type-state, so the requested
   combination decides the output: plain → `Vec<R::Data>`, `.with_report()` →
   `AuthorizedRead<_>`, `.load(…)`/`.aggregate(…)`/`.computed(…)` →
-  `Vec<Loaded<_>>`, both → `AuthorizedRead<Loaded<_>>` (the pairing the older
-  `read_authorized` / `read_loaded` entry points cannot express; they remain as
-  the underlying calls). `.filter(f)` narrows the rows (repeated calls combine
+  `Vec<Loaded<_>>`, both → `AuthorizedRead<Loaded<_>>`. `.filter(f)` narrows the rows (repeated calls combine
   with **and**); `.param(k, v)` / `.params(bag)` set inputs for the action's
   preparations. Ordering and paging: `.sort_asc`/`.sort_desc` with
   either `.after(cursor)` or `.offset(n)`, finished by `.page()` or
@@ -596,20 +594,19 @@ derived handler context can *reach*.
 ## Putting it together
 
 A single `Todo` resource, declared with `#[derive(Resource)]`: the default CRUD
-actions, a **custom `complete` action** that carries its own typed method, one
-derived read value, an owner-only authorization rule, and a filtered read. One block covers declaration, behavior, build,
-and the ways an action is run — the derive-generated typed method *and* the
-single `handle_action` entry point they both wrap.
+actions, a **custom `complete` action**, one derived read value, an owner-only
+authorization rule, and a filtered read. One block covers declaration, behavior,
+build, and the ways an action is run — the typed verbs *and* the single `run`
+entry point they wrap.
 
 ```rust
 // 1. Declare the resource. The derive infers one Attribute per field and emits
-//    the default CRUD actions (`create` / `read` / `update` / `destroy`), a typed
-//    method for each, `type Data = Self`, and the Record conversions.
+//    the default CRUD actions (`create` / `read` / `update` / `destroy`),
+//    `type Data = Self`, and the Record conversions.
 //
 //    `#[action(update, name = "complete")]` declares ONE custom action beyond the
-//    CRUD set: the derive adds its ActionDef and a compile-checked
-//    `Todo::complete(&app, &mut ctx, id, params)` method. The attribute only
-//    *declares* the action — its behavior (below) is attached as explicit code.
+//    CRUD set. The attribute only *declares* the action — its behavior (below)
+//    is attached as explicit code.
 #[derive(Resource, Default)]
 #[resource(name = "todo")]
 #[action(update, name = "complete")]
@@ -625,11 +622,10 @@ struct Todo {
     created_at: i64,
 }
 
-// 1b. Behavior for the custom action, attached as explicit code: a `Change` that
-//     forces `done = true`. Because the derive owns `actions()`, wire the change
-//     by registering it against the `complete` action (a hand-written `actions()`
-//     override, or a change registered on the domain) — the derive declares the
-//     action; you supply what it does. A derived read value rounds out the shape.
+// 1b. Behavior for the custom action: a `Change` that forces `done = true`.
+//     Because the derive owns `actions()`, attaching it today means
+//     hand-writing `actions()` with `ActionDef::update("complete").change(..)`.
+//     A derived read value rounds out the shape.
 struct MarkDone;
 #[async_trait]
 impl Change for MarkDone {
@@ -647,27 +643,24 @@ impl Change for MarkDone {
 let policies = PolicySet::new()
     .with(ScopedPolicy::resource("todo", "owner-only", Arc::new(OwnerOnly)));
 
-// 3. Build the domain once — with its shared-client bag (empty here).
-let app = Domain::new(
-    DomainConfig { resources: vec![erase::<Todo>()], policies, ..Default::default() },
-    DomainContext::new(),
-);
+// 3. Build the domain once.
+let app = Domain::builder().register::<Todo>().policies(policies).build();
 
 // 4. Per request: a Context carrying who is acting, over a data layer — here the
 //    reference in-memory layer.
 let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 ctx.set_actor(current_user);
 
-// 5a. Write via the derive's typed method — returns a typed `Todo`, not a Record.
+// 5a. Write via the typed verb — returns a typed `Todo`, not a Record.
 let todo: Todo =
-    Todo::create(&app, &mut ctx, Record::from_iter([("title", "Ship v1")])).await?;
+    app.create::<Todo>(&mut ctx, Record::from_iter([("title", "Ship v1")])).await?;
 
-// 5b. The SAME action via the single entry point. handle_action dispatches by the
-//     action's kind + the input shape; the outcome carries raw Records, projected
-//     back with `.into_data()`. `Todo::create` above is exactly this call, wrapped.
+// 5b. The SAME action via the single entry point, by name; the outcome carries
+//     raw Records, projected back with `.into_data()`. `create` above is
+//     exactly this call, wrapped.
 let todo: Todo = app
-    .handle_action::<Todo>(&mut ctx, "create",
-        ActionInput::create_record(Record::from_iter([("title", "Ship v1")])))
+    .run::<Todo>(&mut ctx, "create",
+        ActionInput::create(Record::from_iter([("title", "Ship v1")])))
     .await?
     .into_data::<Todo>()?;
 
@@ -682,12 +675,12 @@ let open = app
     .computed("age_days")
     .await?;
 
-// 5d. The custom action, both ways. The typed method reads like domain vocabulary;
-//     handle_action("complete", …) reaches the identical authorized pipeline by
-//     name. Either fires the todo.complete DomainEvent post-commit.
-let done: Todo = Todo::complete(&app, &mut ctx, todo.id.clone().into(), Record::new()).await?;
-app.handle_action::<Todo>(&mut ctx, "complete",
-    ActionInput::update_record(todo.id.into(), Record::new())).await?;
+// 5d. The custom action, by name. Fires the todo.complete DomainEvent
+//     post-commit.
+let done: Todo = app
+    .run::<Todo>(&mut ctx, "complete", ActionInput::update(todo.id, Record::new()))
+    .await?
+    .into_data()?;
 
 // 5e. Typed query — a `read` reached through `query`, returning a custom
 //     aggregation resource. Authorized/redacted as a Read of its result resource;
@@ -695,8 +688,8 @@ app.handle_action::<Todo>(&mut ctx, "complete",
 let stats = app.query(&ctx, StatsByOwner).await?;
 ```
 
-> One execution surface underneath: `Todo::create` and `Todo::complete` are
-> compile-checked wrappers over the same `handle_action` the dynamic caller uses,
-> so the typed and by-name doors reach the identical authorized pipeline. The
+> One execution surface underneath: the typed verbs are wrappers over the same
+> `run` the by-name caller uses, so both reach the identical authorized
+> pipeline. The
 > `Domain` is `Send + Sync + Clone`, so `app` can be cloned across a thread pool:
 > one domain, a fresh `Context` per request.

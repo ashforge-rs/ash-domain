@@ -82,7 +82,7 @@
 //! ## Example
 //!
 //! ```
-//! use ash_domain::{erase, Context, Domain, DomainConfig, DomainContext, Record, Value, Query, Resource};
+//! use ash_domain::{Context, Domain, Record, Value, Query, Resource};
 //! use ash_domain::action::{ActionDef, ActionInput};
 //! use ash_domain::attribute::{Attribute, AttrType};
 //! use ash_domain::datalayer::memory::InMemoryDataLayer;
@@ -112,17 +112,13 @@
 //!     //    default-deny, so a domain with no policies must say so explicitly
 //!     //    (`PolicySet::permissive()`); register real policies instead when
 //!     //    the domain gates access itself.
-//!     let domain = Domain::new(DomainConfig {
-//!         resources: vec![erase::<Note>()],
-//!         policies: ash_domain::PolicySet::permissive(),
-//!         ..DomainConfig::default()
-//!     }, DomainContext::new());
+//!     let domain = Domain::builder().register::<Note>().permissive().build();
 //!
 //!     // 3. Create the context up front over a persistence backend, then thread
 //!     //    it — `&mut` — through the actions. A bare `Arc<DataLayer>` is a `Store`.
 //!     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 //!     let created = domain
-//!         .handle_action::<Note>(&mut ctx, "create", ActionInput::create_record(Record::from_iter([("title", "hello")])))
+//!         .run::<Note>(&mut ctx, "create", ActionInput::create(Record::from_iter([("title", "hello")])))
 //!         .await
 //!         .unwrap()
 //!         .into_record()
@@ -131,7 +127,7 @@
 //!     assert_eq!(created.get("done"), Some(&Value::Bool(false))); // default applied
 //!
 //!     let all = domain
-//!         .handle_action::<Note>(&mut ctx, "read", ActionInput::read(Query::new("note")))
+//!         .run::<Note>(&mut ctx, "read", ActionInput::read(Query::new("note")))
 //!         .await
 //!         .unwrap()
 //!         .into_records()
@@ -196,8 +192,8 @@ pub use ash_log;
 pub use ash_time;
 
 pub use action::{
-    ActionDef, ActionInput, ActionKind, ActionOutcome, ActionResult, Change, Changeset,
-    GenericHandler, Preparation, Validation,
+    ActionDef, ActionInput, ActionKind, ActionOutcome, Change, Changeset, GenericHandler,
+    Preparation, Validation,
 };
 pub use aggregate::{Aggregate, AggregateKind, Computed, Computer};
 pub use attribute::{AttrType, Attribute};
@@ -207,8 +203,7 @@ pub use clock::{Clock, SystemClock};
 pub use context::{Context, ContextId, DomainContext, Extensions, FromRef, HandlerContext, Store};
 pub use datalayer::{DataLayer, Transaction};
 pub use domain::{
-    Bound, DEFAULT_MAX_BATCH, DEFAULT_MAX_LOAD_DEPTH, DEFAULT_MAX_ROWS, Domain, DomainBuilder,
-    DomainConfig,
+    DEFAULT_MAX_BATCH, DEFAULT_MAX_LOAD_DEPTH, DEFAULT_MAX_ROWS, Domain, DomainBuilder,
 };
 pub use error::{Error, Result};
 pub use event::{DomainEvent, Emitter, EventHandler};
@@ -227,8 +222,8 @@ pub use query::{Cursor, Query, SortDirection, SortKey};
 pub use query_type::TypedQuery;
 pub use read::{OffsetPage, Page, ReadRequest};
 pub use resource::{
-    Cardinality, Embeddable, ErasedResource, Loaded, Relationship, Resource, ResourceHandle,
-    TenantStrategy, Through, erase,
+    Cardinality, Embeddable, Loaded, Relationship, Resource, ResourceHandle, TenantStrategy,
+    Through,
 };
 pub use schema::DomainSchema;
 pub use value::{FromRecord, FromValue, IntoRecord, Record, Value};
@@ -253,31 +248,21 @@ pub use value::{FromRecord, FromValue, IntoRecord, Record, Value};
 ///   relationship = "...", field = "...")]`, repeatable (`field` for
 ///   sum/min/max). Computed fields reference a `Computer` type, so they stay a
 ///   hand-written [`Resource::computed`] override.
-/// - Typed interface: for the default CRUD actions the derive also generates
-///   compile-checked associated fns — `Note::create(&domain, &mut ctx, params)`,
-///   `read`, `get` (one row by primary key), `update`, `destroy` — so you name
-///   the action as a method, not a
-///   string. Each wraps the single [`Domain::handle_action`] entry point and
-///   projects its outcome back into the typed row.
 /// - Custom actions: `#[action(update, name = "completed")]` (repeatable) declares
-///   an action beyond the CRUD set and generates a typed method for it —
-///   `Note::completed(&domain, &mut ctx, id, params)`, reachable dynamically as
-///   `domain.handle_action::<Note>(&mut ctx, "completed", ActionInput::update(id, params))`.
-///   The attribute is declarative — it names the action and its shape (`create` /
-///   `update` / `destroy` / `read`); the action's *behavior* (the
-///   [`Change`] that sets `completed = true`) is attached as
-///   explicit code. Generic actions, which
-///   need a handler at declaration, stay on the hand-written `actions()` path and
-///   run via `ActionInput::generic(input)`.
+///   an action beyond the CRUD set, run with
+///   `domain.run::<Note>(&mut ctx, "completed", ActionInput::update(id, params))`
+///   (a custom read: `domain.read::<Note>(&ctx).action("recent")`). The
+///   attribute names the action and its kind (`create` / `update` / `destroy` /
+///   `read`); generic actions, which need a handler at declaration, stay on the
+///   hand-written `actions()` path.
 ///
-/// A derived resource is resolved by type and hands back **its own struct** —
-/// `#[derive(Resource)]` also generates the [`FromRecord`]/[`IntoRecord`]
-/// conversions and the typed action methods, so `Note::create` returns a `Note`,
-/// not a `Record`:
+/// A derived resource hands back **its own struct** — `#[derive(Resource)]` also
+/// generates the [`FromRecord`]/[`IntoRecord`] conversions, so
+/// `domain.create::<Note>(…)` returns a `Note`, not a `Record`:
 ///
 /// ```
 /// use std::sync::Arc;
-/// use ash_domain::{erase, Context, Domain, DomainConfig, DomainContext, Record, Query, Resource};
+/// use ash_domain::{Context, Domain, Record, Resource};
 /// use ash_domain::datalayer::memory::InMemoryDataLayer;
 ///
 /// #[derive(Resource, Default)]
@@ -292,23 +277,17 @@ pub use value::{FromRecord, FromValue, IntoRecord, Record, Value};
 ///
 /// let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
 /// rt.block_on(async {
-///     let domain = Domain::new(DomainConfig {
-///         resources: vec![erase::<Note>()],
-///         policies: ash_domain::PolicySet::permissive(),
-///         ..DomainConfig::default()
-///     }, DomainContext::new());
+///     let domain = Domain::builder().register::<Note>().permissive().build();
 ///
 ///     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
-///     // Typed code interface: `Note::create` is generated by the derive, so the
-///     // resource and action name are both compile-checked (no `::<Note>("create")`).
-///     let created: Note = Note::create(&domain, &mut ctx, Record::from_iter([("title", "hi")]))
+///     let created: Note = domain
+///         .create::<Note>(&mut ctx, Record::from_iter([("title", "hi")]))
 ///         .await
 ///         .unwrap();
 ///     assert_eq!(created.done, false);       // default applied, typed field
 ///     assert!(!created.id.is_empty());       // primary key auto-generated
 ///
-///     // `read`/`update`/`destroy` are generated the same way.
-///     let all: Vec<Note> = Note::read(&domain, &mut ctx, Query::new("note")).await.unwrap();
+///     let all: Vec<Note> = domain.read::<Note>(&ctx).await.unwrap();
 ///     assert_eq!(all.len(), 1);
 /// });
 /// ```
@@ -318,7 +297,7 @@ pub use value::{FromRecord, FromValue, IntoRecord, Record, Value};
 /// a `belongs_to` author and a mapped column reads:
 ///
 /// ```
-/// use ash_domain::{erase, Resource, TenantStrategy, Cardinality, AggregateKind};
+/// use ash_domain::{Resource, TenantStrategy, Cardinality, AggregateKind};
 ///
 /// #[derive(Resource, Default)]
 /// #[resource(name = "post", table = "posts", tenant = "org_id")]
@@ -335,8 +314,7 @@ pub use value::{FromRecord, FromValue, IntoRecord, Record, Value};
 ///     title: String,
 /// }
 ///
-/// let h = erase::<Post>();
-/// assert_eq!(h.storage_name(), "posts");                 // table override
+/// assert_eq!(Post::table().as_deref(), Some("posts"));   // table override
 /// assert_eq!(Post::tenant(), Some(TenantStrategy::Attribute("org_id".into())));
 /// assert_eq!(Post::relationships().len(), 2);
 /// assert_eq!(Post::aggregates()[0].kind, AggregateKind::Count);
@@ -384,10 +362,7 @@ pub use ash_domain_macros::Projection;
 ///
 /// ```
 /// use std::sync::Arc;
-/// use ash_domain::{
-///     erase, Context, DataLayer, Domain, DomainConfig, DomainContext, Projection,
-///     PolicySet, Record, Result, Store, TypedQuery, Value,
-/// };
+/// use ash_domain::{Context, DataLayer, Domain, Projection, PolicySet, Record, Result, Store, TypedQuery, Value};
 /// use ash_domain::datalayer::memory::InMemoryDataLayer;
 ///
 /// #[derive(Projection, Default)]
@@ -428,11 +403,7 @@ pub use ash_domain_macros::Projection;
 ///
 /// # let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
 /// # rt.block_on(async {
-/// let domain = Domain::new(DomainConfig {
-///     resources: vec![erase::<OwnerStats>()],
-///     policies: PolicySet::permissive(),
-///     ..Default::default()
-/// }, DomainContext::new());
+/// let domain = Domain::builder().register::<OwnerStats>().permissive().build();
 /// let ctx = Context::new(Backend(Arc::new(InMemoryDataLayer::new())));
 ///
 /// let rows: Vec<OwnerStats> = domain.query(&ctx, StatsByOwner).await.unwrap();
@@ -459,10 +430,7 @@ pub use ash_domain_macros::Projection;
 ///
 /// ```
 /// use std::sync::Arc;
-/// use ash_domain::{
-///     erase, Context, DataLayer, Domain, DomainConfig, DomainContext, Projection,
-///     PolicySet, Record, Result, Store, TenantStrategy, TypedQuery, Value,
-/// };
+/// use ash_domain::{Context, DataLayer, Domain, Projection, PolicySet, Record, Result, Store, TenantStrategy, TypedQuery, Value};
 /// use ash_domain::datalayer::memory::InMemoryDataLayer;
 ///
 /// // A tenant-scoped projection: it carries an `org_id` discriminator.
@@ -502,11 +470,7 @@ pub use ash_domain_macros::Projection;
 ///
 /// # let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
 /// # rt.block_on(async {
-/// let domain = Domain::new(DomainConfig {
-///     resources: vec![erase::<OrgStats>()],
-///     policies: PolicySet::permissive(),
-///     ..Default::default()
-/// }, DomainContext::new());
+/// let domain = Domain::builder().register::<OrgStats>().permissive().build();
 ///
 /// let mut ctx = Context::new(Backend(Arc::new(InMemoryDataLayer::new())));
 /// ctx.set_tenant("acme");
@@ -556,7 +520,7 @@ pub use ash_domain_macros::TypedQuery;
 ///
 /// ```
 /// # use std::sync::Arc;
-/// # use ash_domain::{Embeddable, Resource, Context, Domain, DomainConfig, DomainContext, Record, Value, erase};
+/// # use ash_domain::{Embeddable, Resource, Context, Domain, Record, Value};
 /// # use ash_domain::datalayer::memory::InMemoryDataLayer;
 /// #[derive(Embeddable, Default, PartialEq, Debug)]
 /// struct Address {
@@ -576,20 +540,13 @@ pub use ash_domain_macros::TypedQuery;
 ///
 /// let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
 /// rt.block_on(async {
-///     let domain = Domain::new(DomainConfig {
-///         resources: vec![erase::<Customer>()],
-///         policies: ash_domain::PolicySet::permissive(),
-///         ..Default::default()
-///     }, DomainContext::new());
+///     let domain = Domain::builder().register::<Customer>().permissive().build();
 ///     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 ///
 ///     // Build the embed as a nested map; omit `country` to prove the default.
 ///     let mut addr = Record::new();
 ///     addr.insert("city", "London");
-///     let created: Customer = Customer::create(
-///         &domain, &mut ctx,
-///         Record::from_iter([("address", Value::from(addr))]),
-///     ).await.unwrap();
+///     let created: Customer = domain.create::<Customer>(&mut ctx, Record::from_iter([("address", Value::from(addr))])).await.unwrap();
 ///
 ///     assert_eq!(created.address, Address { city: "London".into(), country: "US".into() });
 /// });

@@ -10,8 +10,8 @@ use ash_domain::datalayer::DataLayer;
 use ash_domain::event::{DomainEvent, EventHandler};
 use ash_domain::sandbox::Sandbox;
 use ash_domain::{
-    ActionDef, ActionInput, Domain, DomainConfig, DomainContext, Error, PolicySet, Record,
-    Resource, Result, Value, erase, expect_none, expect_one,
+    ActionDef, ActionInput, Domain, DomainBuilder, Error, Record, Resource, Result, Value,
+    expect_none, expect_one,
 };
 
 struct Note;
@@ -32,28 +32,21 @@ impl Resource for Note {
     }
 }
 
-fn note_domain(config: DomainConfig) -> Domain {
-    Domain::new(
-        DomainConfig {
-            resources: vec![erase::<Note>()],
-            policies: PolicySet::permissive(),
-            ..config
-        },
-        DomainContext::new(),
-    )
+fn note_domain(builder: DomainBuilder) -> Domain {
+    builder.register::<Note>().permissive().build()
 }
 
 #[tokio::test]
 async fn a_write_runs_inside_a_recorded_transaction() -> Result<()> {
     let sb = Sandbox::new();
-    let domain = note_domain(sb.config());
+    let domain = note_domain(sb.builder());
     let mut ctx = sb.transactional_context();
 
     domain
-        .handle_action::<Note>(
+        .run::<Note>(
             &mut ctx,
             "create",
-            ActionInput::create(Record::from_iter([("id", "n1"), ("body", "hello")]))?,
+            ActionInput::create(Record::from_iter([("id", "n1"), ("body", "hello")])),
         )
         .await?;
 
@@ -80,7 +73,7 @@ async fn a_write_runs_inside_a_recorded_transaction() -> Result<()> {
 #[tokio::test]
 async fn a_failed_commit_leaves_nothing_durable() -> Result<()> {
     let sb = Sandbox::new();
-    let domain = note_domain(sb.config());
+    let domain = note_domain(sb.builder());
     let layer = sb.layer();
     let store =
         ash_domain::sandbox::TransactionalSpyStore::over_spy(layer.clone(), sb.effects.clone())
@@ -94,10 +87,10 @@ async fn a_failed_commit_leaves_nothing_durable() -> Result<()> {
     });
 
     let err = domain
-        .handle_action::<Note>(
+        .run::<Note>(
             &mut ctx,
             "create",
-            ActionInput::create(Record::from_iter([("id", "n1"), ("body", "hello")]))?,
+            ActionInput::create(Record::from_iter([("id", "n1"), ("body", "hello")])),
         )
         .await
         .unwrap_err();
@@ -149,17 +142,14 @@ impl EventHandler for OutboxHandler {
 #[tokio::test]
 async fn an_outbox_row_is_staged_inside_the_write_transaction() -> Result<()> {
     let sb = Sandbox::new();
-    let domain = note_domain(DomainConfig {
-        event_handlers: vec![Arc::new(OutboxHandler)],
-        ..sb.config()
-    });
+    let domain = note_domain(sb.builder().event_handler(Arc::new(OutboxHandler)));
     let mut ctx = sb.transactional_context();
 
     domain
-        .handle_action::<Note>(
+        .run::<Note>(
             &mut ctx,
             "create",
-            ActionInput::create(Record::from_iter([("id", "n1"), ("body", "hello")]))?,
+            ActionInput::create(Record::from_iter([("id", "n1"), ("body", "hello")])),
         )
         .await?;
 
@@ -199,20 +189,17 @@ async fn a_staging_failure_rolls_the_write_back() -> Result<()> {
     }
 
     let sb = Sandbox::new();
-    let domain = note_domain(DomainConfig {
-        event_handlers: vec![Arc::new(FailingOutbox)],
-        ..sb.config()
-    });
+    let domain = note_domain(sb.builder().event_handler(Arc::new(FailingOutbox)));
     let layer = sb.layer();
     let store =
         ash_domain::sandbox::TransactionalSpyStore::over_spy(layer.clone(), sb.effects.clone());
     let mut ctx = ash_domain::Context::new(store);
 
     let err = domain
-        .handle_action::<Note>(
+        .run::<Note>(
             &mut ctx,
             "create",
-            ActionInput::create(Record::from_iter([("id", "n1"), ("body", "hello")]))?,
+            ActionInput::create(Record::from_iter([("id", "n1"), ("body", "hello")])),
         )
         .await
         .unwrap_err();
@@ -255,14 +242,14 @@ async fn a_batch_create_is_recorded_as_one_call() -> Result<()> {
     // The point of a batch is that it is *one* round trip; the log must show
     // that, not N separate creates.
     let sb = Sandbox::new();
-    let domain = note_domain(sb.config());
+    let domain = note_domain(sb.builder());
     let mut ctx = sb.context();
 
     domain
-        .handle_action::<Note>(
+        .run::<Note>(
             &mut ctx,
             "create",
-            ActionInput::create_many_records(vec![
+            ActionInput::create_many(vec![
                 Record::from_iter([("id", "n1"), ("body", "a")]),
                 Record::from_iter([("id", "n2"), ("body", "b")]),
                 Record::from_iter([("id", "n3"), ("body", "c")]),
@@ -282,35 +269,28 @@ async fn a_versioned_update_records_the_conditional_write() -> Result<()> {
     // Taking the unconditional path for a versioned resource is the lost-update
     // bug itself, so a scenario must be able to assert which path ran.
     let sb = Sandbox::new();
-    let domain = Domain::new(
-        DomainConfig {
-            resources: vec![erase::<Acct>()],
-            policies: PolicySet::permissive(),
-            ..sb.config()
-        },
-        DomainContext::new(),
-    );
+    let domain = sb.builder().register::<Acct>().permissive().build();
     let mut ctx = sb.context();
 
     domain
-        .handle_action::<Acct>(
+        .run::<Acct>(
             &mut ctx,
             "create",
             ActionInput::create(Record::from_iter([
                 ("id", Value::from("a1")),
                 ("balance", Value::Int(100)),
-            ]))?,
+            ])),
         )
         .await?;
 
     domain
-        .handle_action::<Acct>(
+        .run::<Acct>(
             &mut ctx,
             "update",
             ActionInput::update(
                 "a1",
                 Record::from_iter([("balance", Value::Int(150)), ("version", Value::Int(1))]),
-            )?,
+            ),
         )
         .await?;
 

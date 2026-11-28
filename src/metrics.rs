@@ -83,7 +83,7 @@ pub struct MetricSample<'a> {
 /// A consumer-supplied sink for per-action [`MetricSample`]s.
 ///
 /// Register one on a [`Domain`](crate::Domain) via
-/// [`DomainConfig::metrics`](crate::DomainConfig::metrics); the domain then calls
+/// [`DomainBuilder::metrics`](crate::DomainBuilder::metrics); the domain then calls
 /// [`record`](Metrics::record) once per action as it finishes. With no `Metrics`
 /// registered the domain does nothing — there is no default backend.
 ///

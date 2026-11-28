@@ -9,7 +9,7 @@
 //!   policy-redacted attribute is returned with the rows.
 //!
 //! Neither axis touches the row bound: every shape runs under the domain's
-//! [`max_rows`](crate::DomainConfig::max_rows) ceiling unless the request states
+//! [`max_rows`](crate::DomainBuilder::max_rows) ceiling unless the request states
 //! its own with [`limit`](ReadRequest::limit).
 //!
 //! [`ReadRequest`] tracks both axes in its *type*, so the requested combination
@@ -271,7 +271,7 @@ impl<'a, R: Resource, B: Store, L, P> ReadRequest<'a, R, B, L, P> {
     /// Bound this read to at most `limit` rows.
     ///
     /// A read that sets no bound of its own still runs under the domain's
-    /// [`max_rows`](crate::DomainConfig::max_rows) ceiling — this is how a caller
+    /// [`max_rows`](crate::DomainBuilder::max_rows) ceiling — this is how a caller
     /// states a smaller, deliberate one (a page size), and the only way to read
     /// more rows than the ceiling allows without changing the domain.
     ///
@@ -355,7 +355,7 @@ impl<'a, R: Resource, B: Store, L, P> ReadRequest<'a, R, B, L, P> {
     /// `"comments.author"`) alongside each row. Moves the request into the
     /// loaded shape: `.await` now yields [`Loaded`] rows. Repeatable. Loaded
     /// destinations are authorized and redacted like a direct read of them —
-    /// see [`Domain::read_loaded`].
+    /// a denial on a loaded relationship fails the whole read.
     pub fn load(mut self, path: impl Into<String>) -> ReadRequest<'a, R, B, WithLoad, P> {
         self.load.push(path.into());
         self.cast()
@@ -863,11 +863,13 @@ mod tests {
     use std::sync::Arc;
 
     use crate::datalayer::memory::InMemoryDataLayer;
+    use crate::domain::DomainConfig;
     use crate::policy::{PolicySet, ScopedPolicy};
+    use crate::resource::erase;
     use crate::resource::{Cardinality, Relationship};
     use crate::{
-        ActionDef, ActionInput, Attribute, Context, Domain, DomainConfig, DomainContext, Error,
-        Filter, Query, Record, Resource, Value, erase,
+        ActionDef, ActionInput, Attribute, Context, Domain, DomainContext, Error, Filter, Query,
+        Record, Resource, Value,
     };
 
     struct Author;
@@ -943,11 +945,10 @@ mod tests {
     /// Seed one author (returning its id) and `posts` posts pointing at it.
     async fn seed(d: &Domain, ctx: &mut Context<Arc<InMemoryDataLayer>>, posts: usize) -> Value {
         let author = d
-            .handle_action::<Author>(
+            .run::<Author>(
                 ctx,
                 "create",
-                ActionInput::create(Record::from_iter([("name", "alice"), ("secret", "s3cr3t")]))
-                    .unwrap(),
+                ActionInput::create(Record::from_iter([("name", "alice"), ("secret", "s3cr3t")])),
             )
             .await
             .unwrap()
@@ -955,14 +956,13 @@ mod tests {
             .unwrap();
         let id = author.get("id").unwrap().clone();
         for i in 0..posts {
-            d.handle_action::<Post>(
+            d.run::<Post>(
                 ctx,
                 "create",
                 ActionInput::create(Record::from_iter([
                     ("author_id", id.clone()),
                     ("title", Value::from(format!("post-{i}"))),
-                ]))
-                .unwrap(),
+                ])),
             )
             .await
             .unwrap();
@@ -1008,13 +1008,9 @@ mod tests {
     async fn default_action_is_the_first_declared_read() {
         let d = domain_with(PolicySet::permissive());
         let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
-        d.handle_action::<Widget>(
-            &mut ctx,
-            "create",
-            ActionInput::create(Record::new()).unwrap(),
-        )
-        .await
-        .unwrap();
+        d.run::<Widget>(&mut ctx, "create", ActionInput::create(Record::new()))
+            .await
+            .unwrap();
 
         // `Widget` declares no action named "read"; the builder must fall back
         // to its first declared read action ("list") rather than erroring.
@@ -1081,14 +1077,14 @@ mod tests {
 
     #[tokio::test]
     async fn erased_read_rejects_unresolvable_requests() {
-        // `handle_action` resolves no loads/aggregates/computed: a query that
+        // `run` resolves no loads/aggregates/computed: a query that
         // carries them must fail loudly, never be silently dropped.
         let d = domain_with(PolicySet::permissive());
         let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 
         let query = Query::new("author").load(["posts"]);
         let err = d
-            .handle_action::<Author>(&mut ctx, "read", ActionInput::read(query.clone()))
+            .run::<Author>(&mut ctx, "read", ActionInput::read(query.clone()))
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Invalid { .. }), "got: {err:?}");
@@ -1109,7 +1105,7 @@ mod tests {
         // A `Filter` names no resource (the type parameter does) and cannot
         // carry loads; the executor stamps the resource on dispatch.
         let outcome = d
-            .handle_action::<Post>(
+            .run::<Post>(
                 &mut ctx,
                 "read",
                 ActionInput::read(Filter::eq("title", "post-1")),

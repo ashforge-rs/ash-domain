@@ -6,7 +6,7 @@
 //! action can run at all is decided by the context you pass it.
 //!
 //! Every action runs through **one entry point**,
-//! [`handle_action`](Domain::handle_action): the resource is resolved by type, the
+//! [`run`](Domain::run): the resource is resolved by type, the
 //! action by name, and the *shape* of the [`ActionInput`]
 //! (params, an id, a query) selects create / read / update / destroy / generic. It
 //! returns an [`ActionOutcome`] of raw
@@ -63,30 +63,11 @@
 //! [`Validation`](crate::action::Validation)s registered on the write action
 //! (run after `before_action`, before persist).
 //!
-//! [`handle_action`](Domain::handle_action) is generic over the context backend
+//! [`run`](Domain::run) is generic over the context backend
 //! and requires it to be a [`Store`] — every action kind, including a generic one,
 //! is driven with the context's persistence backend available.
 //!
-//! A domain is built from a plain [`DomainConfig`] struct, not a builder:
-//!
-//! ```
-//! use ash_domain::{erase, DomainConfig, DomainContext, Domain, Record, Resource};
-//! # use ash_domain::action::ActionDef;
-//! # use ash_domain::attribute::{Attribute, AttrType};
-//! struct Note;
-//! impl Resource for Note {
-//!     const NAME: &'static str = "note";
-//!     type Data = Record;
-//!     fn attributes() -> Vec<Attribute> { vec![Attribute::scalar::<String>("id")] }
-//!     fn actions() -> Vec<ActionDef> { vec![ActionDef::read("read")] }
-//! }
-//!
-//! let domain = Domain::new(DomainConfig {
-//!     resources: vec![erase::<Note>()],
-//!     ..DomainConfig::default()
-//! }, DomainContext::new());
-//! # let _ = domain;
-//! ```
+//! A domain is built with [`Domain::builder`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -102,7 +83,7 @@ use crate::policy::PolicySet;
 use crate::query::Query;
 use crate::resource::{ErasedResource, Resource};
 use crate::trace::trace_span;
-use crate::value::Record;
+use crate::value::{IntoRecord, Record, Value};
 
 /// The registry + executor for a set of resources.
 #[derive(Clone)]
@@ -134,7 +115,7 @@ pub struct Domain {
     /// simply never read.
     trace_gate: crate::trace::TraceGate,
     /// Shutdown gate: once flipped by [`begin_close`](Domain::begin_close) /
-    /// [`close`](Domain::close), every new [`handle_action`](Domain::handle_action)
+    /// [`close`](Domain::close), every new [`run`](Domain::run)
     /// fails fast with [`Error::Closing`] before doing anything observable. Shared
     /// across clones (like `trace_gate`) and starts **off**. See
     /// [`crate::lifecycle`].
@@ -149,61 +130,27 @@ mod tenant;
 mod typed_query;
 mod write;
 
-pub use config::{
-    Bound, DEFAULT_MAX_BATCH, DEFAULT_MAX_LOAD_DEPTH, DEFAULT_MAX_ROWS, DomainBuilder, DomainConfig,
-};
+pub(crate) use config::DomainConfig;
+pub use config::{DEFAULT_MAX_BATCH, DEFAULT_MAX_LOAD_DEPTH, DEFAULT_MAX_ROWS, DomainBuilder};
 
 use registry::{validate_policies, validate_resources};
 
 impl Domain {
-    /// Build a domain from a [`DomainConfig`] and a [`DomainContext`] of shared
-    /// clients, **validating the whole registry first** — see
-    /// [`try_new`](Domain::try_new) for what is checked.
-    ///
-    /// The `domain_context` holds the long-lived handles the domain and its
-    /// handlers reuse across every operation (an HTTP client, a cache pool, an
-    /// external policy-service client). Pass [`DomainContext::new()`] when the
-    /// domain needs no shared clients. Handlers reach them through
-    /// [`HandlerContext::client`](crate::HandlerContext::client).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the config is inconsistent (a relationship to an unregistered
-    /// resource, an aggregate over an unknown relationship, a policy scoped to a
-    /// resource that doesn't exist, …). A domain is built once at startup from
-    /// programmer-authored declarations, so an invalid config is a bug —
-    /// fail-fast at construction, not at request time. Use
-    /// [`try_new`](Domain::try_new) to handle the error instead.
-    pub fn new(config: DomainConfig, domain_context: DomainContext) -> Self {
+    /// Build a domain, panicking on an invalid configuration. Crate-internal:
+    /// [`DomainBuilder::build`] is the public door.
+    pub(crate) fn new(config: DomainConfig, domain_context: DomainContext) -> Self {
         Self::try_new(config, domain_context)
-            .unwrap_or_else(|e| panic!("invalid DomainConfig: {e}"))
+            .unwrap_or_else(|e| panic!("invalid domain configuration: {e}"))
     }
 
-    /// Fallible form of [`new`](Domain::new): build the domain, returning
-    /// [`Error::Invalid`] if the config's declarations are inconsistent.
-    ///
-    /// The registry is validated **at construction**, so a mistake surfaces at
-    /// startup instead of as a runtime failure on some future request. Checked:
-    ///
-    /// - resource names are unique; attribute and action names are unique per
-    ///   resource; a generic action carries a handler;
-    /// - every relationship points at a registered destination resource, its
-    ///   `source_attribute` exists on the declaring resource and its
-    ///   `destination_attribute` on the destination; a `through` join resource is
-    ///   registered and carries both join attributes;
-    /// - every aggregate rolls up a declared relationship, and aggregate /
-    ///   computed names collide with neither each other nor the attributes;
-    /// - a [`TenantStrategy::Attribute`](crate::TenantStrategy::Attribute) discriminator exists as an attribute;
-    /// - every policy scope refers to a registered resource, and an
-    ///   action/attribute scope to a declared action/attribute.
-    pub fn try_new(config: DomainConfig, mut domain_context: DomainContext) -> Result<Self> {
+    /// Build a domain, validating the whole registry first. Crate-internal:
+    /// [`DomainBuilder::try_build`] is the public door.
+    pub(crate) fn try_new(config: DomainConfig, mut domain_context: DomainContext) -> Result<Self> {
         let mut resources: HashMap<String, Arc<dyn ErasedResource>> = HashMap::new();
         for resource in config.resources {
             let name = resource.name().to_string();
             if resources.insert(name.clone(), resource).is_some() {
-                return Err(Error::invalid(format!(
-                    "duplicate resource `{name}` in DomainConfig"
-                )));
+                return Err(Error::invalid(format!("duplicate resource `{name}`")));
             }
         }
         validate_resources(&resources)?;
@@ -238,14 +185,7 @@ impl Domain {
         })
     }
 
-    /// Start building a domain with a fluent [`DomainBuilder`] instead of
-    /// assembling a [`DomainConfig`] struct literal.
-    ///
-    /// The two forms are equivalent — the builder just wraps `DomainConfig` — but
-    /// the builder reads better for the common case: `register::<R>()` hides the
-    /// [`erase`](crate::erase) call, chained setters replace the
-    /// `..DomainConfig::default()` spread, and there is one entry point instead of
-    /// the `(config, context)` pair `new` takes.
+    /// Start building a domain. See [`DomainBuilder`] for every setting.
     ///
     /// ```
     /// # use ash_domain::{Domain, Resource, Attribute, ActionDef, Record};
@@ -313,7 +253,7 @@ impl Domain {
 
     /// Flip the **close gate**: stop accepting new work, without touching clients.
     ///
-    /// After this, every new [`handle_action`](Domain::handle_action) call fails
+    /// After this, every new [`run`](Domain::run) call fails
     /// fast with [`Error::Closing`] *before* it does anything observable (no
     /// staging, no authorization, no storage). Work another task has *already*
     /// entered is not interrupted — the gate is checked at the entry, so this is a
@@ -437,15 +377,8 @@ impl Domain {
         }
     }
 
-    /// Bind this domain to a [`Context`] and get a [`Bound`] handle you call the
-    /// CRUD verbs on directly — `bound.create::<Todo>(todo)` instead of
-    /// `Todo::create(&domain, &mut ctx, todo)`.
-    ///
-    /// The handle borrows the domain and mutably borrows the context for its
-    /// lifetime, so the `(&domain, &mut ctx)` pair is threaded **once** here
-    /// rather than at every call site. It is a thin, zero-cost convenience over
-    /// [`handle_action`](Domain::handle_action): same pipeline, same
-    /// authorization, same results — only the plumbing moves off the call.
+    /// Create a record of `R` through its create action (the first one `R`
+    /// declares), returning the typed row.
     ///
     /// ```
     /// # use ash_domain::{Domain, Context, Resource, Attribute, ActionDef, Record};
@@ -459,25 +392,84 @@ impl Domain {
     /// #         vec![Attribute::scalar::<String>("id"), Attribute::scalar::<String>("message")]
     /// #     }
     /// #     fn actions() -> Vec<ActionDef> {
-    /// #         vec![ActionDef::create("create"), ActionDef::read("read")]
+    /// #         vec![ActionDef::create("create"), ActionDef::read("read"), ActionDef::destroy("destroy")]
     /// #     }
     /// # }
     /// # async fn run() -> ash_domain::Result<()> {
     /// let domain = Domain::builder().register::<Todo>().permissive().build();
     /// let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
     ///
-    /// let mut todos = domain.bind(&mut ctx);
-    /// let made = todos.create::<Todo>(Record::from_iter([("message", "buy milk")])).await?;
-    /// let got = todos.get::<Todo>(made.get("id").cloned().unwrap()).await?;
+    /// let made = domain.create::<Todo>(&mut ctx, Record::from_iter([("message", "buy milk")])).await?;
+    /// let id = made.get("id").cloned().unwrap();
+    /// let got = domain.read::<Todo>(&ctx).get(id.clone()).await?;
+    /// domain.destroy::<Todo>(&mut ctx, id).await?;
+    /// # let _ = got;
     /// # Ok(())
     /// # }
     /// ```
-    pub fn bind<'a, B: Store>(&'a self, ctx: &'a mut Context<B>) -> Bound<'a, B> {
-        Bound { domain: self, ctx }
+    pub async fn create<R: Resource>(
+        &self,
+        ctx: &mut Context<impl Store>,
+        input: impl IntoRecord,
+    ) -> Result<R::Data> {
+        let action = default_action::<R>(ActionKind::Create)?;
+        self.run::<R>(ctx, &action, ActionInput::create(input.into_record()?))
+            .await?
+            .into_data()
     }
 
-    /// Run an action of `R` by name — the **single entry point** for every
-    /// action kind.
+    /// Create several records of `R` in one batch through its create action.
+    ///
+    /// Each row is staged, authorized and validated on its own; only the
+    /// persist is batched, and nothing is written until every row has passed.
+    pub async fn create_many<R: Resource>(
+        &self,
+        ctx: &mut Context<impl Store>,
+        rows: impl IntoIterator<Item = impl IntoRecord>,
+    ) -> Result<Vec<R::Data>> {
+        let action = default_action::<R>(ActionKind::Create)?;
+        let rows = rows
+            .into_iter()
+            .map(IntoRecord::into_record)
+            .collect::<Result<Vec<_>>>()?;
+        self.run::<R>(ctx, &action, ActionInput::create_many(rows))
+            .await?
+            .into_data_vec()
+    }
+
+    /// Update the record `id` of `R` through its update action (the first one
+    /// `R` declares), returning the typed row.
+    pub async fn update<R: Resource>(
+        &self,
+        ctx: &mut Context<impl Store>,
+        id: impl Into<Value>,
+        input: impl IntoRecord,
+    ) -> Result<R::Data> {
+        let action = default_action::<R>(ActionKind::Update)?;
+        self.run::<R>(ctx, &action, ActionInput::update(id, input.into_record()?))
+            .await?
+            .into_data()
+    }
+
+    /// Destroy the record `id` of `R` through its destroy action (the first one
+    /// `R` declares).
+    pub async fn destroy<R: Resource>(
+        &self,
+        ctx: &mut Context<impl Store>,
+        id: impl Into<Value>,
+    ) -> Result<()> {
+        let action = default_action::<R>(ActionKind::Destroy)?;
+        self.run::<R>(ctx, &action, ActionInput::destroy(id))
+            .await?;
+        Ok(())
+    }
+
+    /// Run an action of `R` by name — any kind, including custom actions.
+    ///
+    /// [`create`](Domain::create), [`update`](Domain::update),
+    /// [`destroy`](Domain::destroy) and [`read`](Domain::read) are typed
+    /// shortcuts over this for a resource's default actions; reach for `run`
+    /// for a named action (`"complete"`, `"archive"`) or a generic one.
     ///
     /// The action's declared [`ActionKind`] selects the operation, and `input`
     /// must have the matching shape — input of any other shape is rejected with
@@ -492,7 +484,7 @@ impl Domain {
     /// | `Generic`   | [`ActionInput::generic`] (params)           |
     ///
     /// The result is an [`ActionOutcome`] carrying raw [`Record`]s (a write yields
-    /// one, a read many, a generic a [`Value`](crate::Value), a destroy nothing). Project it into
+    /// one, a read many, a generic a [`Value`], a destroy nothing). Project it into
     /// a typed [`Data`](crate::Resource::Data) with
     /// [`ActionOutcome::into_data`] / [`into_data_vec`](ActionOutcome::into_data_vec)
     /// when you want typing.
@@ -505,10 +497,9 @@ impl Domain {
     /// values: a query carrying `load`/`aggregates`/`computed` is **rejected**
     /// with [`Error::Invalid`] (never silently dropped) — build the input with
     /// [`Filter`](crate::Filter), which cannot carry them, and use
-    /// [`Domain::read`] (or [`read_loaded`](Domain::read_loaded)) when you want
-    /// them resolved. A generic handler always receives the context's
+    /// [`Domain::read`] when you want them resolved. A generic handler always receives the context's
     /// [`Store`] as `Some`.
-    pub async fn handle_action<R: Resource>(
+    pub async fn run<R: Resource>(
         &self,
         ctx: &mut Context<impl Store>,
         action: &str,
@@ -561,7 +552,7 @@ impl Domain {
         result
     }
 
-    /// The pipeline dispatch for [`handle_action`](Domain::handle_action), split
+    /// The pipeline dispatch for [`run`](Domain::run), split
     /// out so the entry point can wrap it with timing/metrics on every exit path.
     async fn dispatch_action<R: Resource>(
         &self,
@@ -648,6 +639,19 @@ impl Domain {
     }
 }
 
+/// The name of the first action of `kind` that `R` declares — the action the
+/// typed verbs ([`Domain::create`] and friends) run.
+fn default_action<R: Resource>(kind: ActionKind) -> Result<String> {
+    R::actions()
+        .into_iter()
+        .find(|a| a.kind == kind)
+        .map(|a| a.name)
+        .ok_or_else(|| Error::UnknownAction {
+            resource: R::NAME.to_string(),
+            action: kind.as_str().to_string(),
+        })
+}
+
 /// Find an action by name and kind in a resource's declared actions.
 fn find_action(
     actions: &[ActionDef],
@@ -680,7 +684,7 @@ fn reject_unresolved_read_requests(action: &str, query: &Query) -> Result<()> {
 }
 
 /// Find an action by name regardless of kind — the caller then dispatches on the
-/// returned [`ActionKind`]. Used by [`Domain::handle_action`], the single entry
+/// returned [`ActionKind`]. Used by [`Domain::run`], the single entry
 /// point that serves every kind.
 fn find_action_any(actions: &[ActionDef], resource: &str, name: &str) -> Result<ActionDef> {
     actions

@@ -14,10 +14,7 @@ use std::sync::Arc;
 
 use ash_domain::datalayer::memory::InMemoryDataLayer;
 use ash_domain::policy::{Decision, Policy, PolicyRequest, ScopedPolicy};
-use ash_domain::{
-    Context, Domain, DomainConfig, DomainContext, Error, PolicySet, Query, Record, Resource, Store,
-    Value, async_trait, erase,
-};
+use ash_domain::{Context, Domain, Error, PolicySet, Record, Resource, Store, Value, async_trait};
 
 #[derive(Resource, Default, Debug)]
 #[resource(name = "note")]
@@ -28,14 +25,10 @@ struct Note {
 }
 
 fn note_domain(policies: PolicySet) -> Domain {
-    Domain::new(
-        DomainConfig {
-            resources: vec![erase::<Note>()],
-            policies,
-            ..DomainConfig::default()
-        },
-        DomainContext::new(),
-    )
+    Domain::builder()
+        .register::<Note>()
+        .policies(policies)
+        .build()
 }
 
 fn titles(n: usize) -> Vec<Record> {
@@ -45,10 +38,7 @@ fn titles(n: usize) -> Vec<Record> {
 }
 
 async fn stored(domain: &Domain, ctx: &mut Context<impl Store>) -> usize {
-    Note::read(domain, ctx, Query::new("note"))
-        .await
-        .unwrap()
-        .len()
+    domain.read::<Note>(ctx).await.unwrap().len()
 }
 
 #[tokio::test]
@@ -56,7 +46,8 @@ async fn create_many_returns_the_typed_rows_in_order() {
     let domain = note_domain(PolicySet::permissive());
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 
-    let created = Note::create_many(&domain, &mut ctx, titles(3))
+    let created = domain
+        .create_many::<Note>(&mut ctx, titles(3))
         .await
         .unwrap();
 
@@ -99,7 +90,7 @@ async fn one_denied_row_persists_none_of_the_batch() {
         Record::from_iter([("title", "bad")]),
         Record::from_iter([("title", "also fine")]),
     ];
-    let err = Note::create_many(&domain, &mut ctx, rows).await;
+    let err = domain.create_many::<Note>(&mut ctx, rows).await;
 
     assert!(matches!(err, Err(Error::Forbidden(_))), "got {err:?}");
     assert_eq!(
@@ -116,7 +107,7 @@ async fn a_batch_under_default_deny_is_forbidden() {
     let domain = note_domain(PolicySet::new());
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 
-    let err = Note::create_many(&domain, &mut ctx, titles(2)).await;
+    let err = domain.create_many::<Note>(&mut ctx, titles(2)).await;
     assert!(matches!(err, Err(Error::Forbidden(_))), "got {err:?}");
 }
 
@@ -129,7 +120,7 @@ async fn a_batch_over_the_bound_is_refused() {
         .build();
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 
-    let err = Note::create_many(&domain, &mut ctx, titles(3)).await;
+    let err = domain.create_many::<Note>(&mut ctx, titles(3)).await;
     let Err(Error::Invalid { message, .. }) = err else {
         panic!("expected Invalid, got {err:?}");
     };

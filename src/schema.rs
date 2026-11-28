@@ -1,7 +1,7 @@
 //! The registry, as data: [`DomainSchema`] and the JSON Schema export.
 //!
 //! A [`Domain`] already knows the exact shape of every resource
-//! it will serve — that is what [`try_new`](crate::Domain::try_new) validated.
+//! it will serve — that is what [`try_build`](crate::DomainBuilder::try_build) validated.
 //! This module hands that knowledge back as an inspectable, serializable value,
 //! so the things a resource-oriented framework is *supposed* to derive (an API
 //! description, an admin UI, a client type, a doc page, a fixture generator) can
@@ -12,7 +12,7 @@
 //! registered resources and returns; calling it twice returns the same thing.
 //!
 //! ```
-//! use ash_domain::{erase, Domain, Record, Resource};
+//! use ash_domain::{Domain, Record, Resource};
 //! # use ash_domain::action::ActionDef;
 //! # use ash_domain::attribute::Attribute;
 //! struct Note;
@@ -575,7 +575,7 @@ impl AggregateSchema {
 /// One declared action.
 #[derive(Debug, Clone, Serialize)]
 pub struct ActionSchema {
-    /// The action name — what `handle_action` is called with.
+    /// The action name — what `run` is called with.
     pub name: String,
     /// `"read"` / `"create"` / `"update"` / `"destroy"` / `"generic"`.
     pub kind: &'static str,

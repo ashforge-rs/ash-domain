@@ -320,7 +320,7 @@ impl DataLayer for SqliteDataLayer {
 #[cfg(feature = "sandbox")]
 async fn sandbox_demo() -> Result<()> {
     use ash_domain::sandbox::{Sandbox, SpyLayer};
-    use ash_domain::{DomainConfig, DomainContext, erase, expect_count, expect_one};
+    use ash_domain::{expect_count, expect_one};
 
     let sb = Sandbox::new();
     // With `--features sandbox,trace`, also collect the execution trace: the
@@ -332,24 +332,17 @@ async fn sandbox_demo() -> Result<()> {
         SpyLayer::new(SqliteDataLayer::connect().await?, sb.effects.clone())
             .with_faults(sb.faults.clone()),
     );
-    let domain = Domain::new(
-        DomainConfig {
-            resources: vec![erase::<Todo>()],
-            ..sb.config()
-        },
-        DomainContext::new(),
-    );
+    let domain = sb.builder().register::<Todo>().build();
     #[cfg(feature = "trace")]
     domain.enable_tracing();
     let mut ctx = Context::new(layer);
-    let mut todos = domain.bind(&mut ctx);
 
     // A committed create: recorded as a "write" (outcome "ok") and — post-commit
     // — as an "event". The id comes from the seeded generator: same seed, same id.
     let mut todo = Record::new();
     todo.insert("owner".to_string(), Value::from("alice"));
     todo.insert("message".to_string(), Value::from("water plants"));
-    let created = todos.create::<Todo>(todo.clone()).await?;
+    let created = domain.create::<Todo>(&mut ctx, todo.clone()).await?;
     println!(
         "sandbox    created {:?} (deterministic id)",
         created.get("id")
@@ -359,7 +352,7 @@ async fn sandbox_demo() -> Result<()> {
     // and is still recorded (outcome "fault") — but never reaches SQLite.
     sb.faults
         .set(|call| (call.kind == "write").then(|| Error::data_layer("injected: db down")));
-    let err = todos.create::<Todo>(todo).await.unwrap_err();
+    let err = domain.create::<Todo>(&mut ctx, todo).await.unwrap_err();
     sb.faults.clear();
     println!("sandbox    second create failed on purpose: {err}");
 
@@ -385,7 +378,7 @@ async fn sandbox_demo() -> Result<()> {
     }
 
     // The real layer agrees with the log: only the committed todo is in SQLite.
-    let rows = todos.read::<Todo>(Query::new(Todo::NAME)).await?;
+    let rows = domain.read::<Todo>(&ctx).await?;
     println!(
         "sandbox    sqlite holds {} row(s), as the log said",
         rows.len()
@@ -403,7 +396,6 @@ async fn main() -> Result<()> {
     let layer = SqliteDataLayer::connect().await?;
     let domain = Domain::builder().register::<Todo>().permissive().build();
     let mut ctx = Context::new(Arc::new(layer));
-    let mut todos = domain.bind(&mut ctx);
 
     // ── make a todo ──────────────────────────────────────────────────────────
     // This example flows raw `Record`s (rather than a derived struct) to keep the
@@ -414,7 +406,7 @@ async fn main() -> Result<()> {
     new_todo.insert("message".to_string(), Value::from("buy milk"));
     new_todo.insert("status".to_string(), Value::from(Status::InProgress));
 
-    let created = todos.create::<Todo>(new_todo).await?;
+    let created = domain.create::<Todo>(&mut ctx, new_todo).await?;
     let id = created.get("id").cloned().unwrap_or(Value::Null);
     println!("made todo  {id:?} -> {:?}", created.get("message"));
 
@@ -422,7 +414,7 @@ async fn main() -> Result<()> {
     // `get` is a read filtered by `id IN (…)`, which the layer turns into SQL.
     // The `status` column comes back as a typed `Status`, exhaustively
     // matchable.
-    match todos.get::<Todo>(id.clone()).await? {
+    match domain.read::<Todo>(&ctx).get(id.clone()).await? {
         Some(todo) => {
             let status = todo
                 .get("status")
@@ -444,8 +436,9 @@ async fn main() -> Result<()> {
     }
 
     // ── list a user's todos ──────────────────────────────────────────────────
-    let alices = todos
-        .read::<Todo>(Query::new("todo").filter(Filter::eq("owner", "alice")))
+    let alices: Vec<Record> = domain
+        .read::<Todo>(&ctx)
+        .filter(Filter::eq("owner", "alice"))
         .await?;
     println!("alice has {} todo(s)", alices.len());
 

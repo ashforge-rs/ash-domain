@@ -17,13 +17,12 @@
 //!
 //! ```no_run
 //! # use ash_domain::sandbox::Sandbox;
-//! # use ash_domain::{Domain, DomainConfig, DomainContext};
 //! # fn demo() -> ash_domain::Result<()> {
 //! let sb = Sandbox::new();
-//! let domain = Domain::new(DomainConfig {
-//!     // resources: vec![erase::<Order>()], extensions: ...,
-//!     ..sb.config() // deterministic clock + ids, recording notifier
-//! }, DomainContext::new());
+//! let domain = sb
+//!     .builder() // deterministic clock + ids, recording notifier
+//!     // .register::<Order>().extension(...)
+//!     .build();
 //! let mut ctx = sb.context(); // recording, fault-injectable in-memory store
 //!
 //! // ... drive the domain, then assert yourself over what was recorded:
@@ -92,7 +91,6 @@ use crate::clock::Clock;
 use crate::context::Context;
 use crate::datalayer::DataLayer;
 use crate::datalayer::memory::InMemoryDataLayer;
-use crate::domain::DomainConfig;
 use crate::error::{Error, Result};
 use crate::event::{DomainEvent, EventHandler};
 use crate::id::IdGenerator;
@@ -105,8 +103,8 @@ use crate::value::{Record, Value};
 /// plan, a manual clock, and a seed for ids.
 ///
 /// This is a *constructor*, not a wrapper — you still build the
-/// [`Domain`](crate::Domain) and drive it yourself. [`config`](Sandbox::config)
-/// hands you a pre-wired [`DomainConfig`] to extend with your resources;
+/// [`Domain`](crate::Domain) and drive it yourself. [`builder`](Sandbox::builder)
+/// hands you a pre-wired domain builder to add your resources to;
 /// [`context`](Sandbox::context) hands you a context over a recording,
 /// fault-injectable in-memory store. The handles are public: script faults via
 /// `sb.faults`, tick time via `sb.clock`, assert via `sb.effects`.
@@ -136,29 +134,27 @@ impl Sandbox {
         }
     }
 
-    /// A [`DomainConfig`] pre-wired for this sandbox: the manual clock, seeded
-    /// ids, and a [`RecordingHandler`] (so every committed action's
-    /// [`DomainEvent`] lands in the log). Extend it with your resources,
-    /// extensions, and policy: `DomainConfig { resources: vec![…], ..sb.config() }`.
+    /// A [`DomainBuilder`](crate::DomainBuilder) pre-wired for this sandbox:
+    /// the manual clock, seeded ids, and a [`RecordingHandler`] (so every
+    /// committed action's [`DomainEvent`] lands in the log). Register your
+    /// resources, extensions and policies on it and build.
     ///
-    /// The config ships **permissive** policies — the sandbox exercises side
-    /// effects, and the domain's operation gate is default-deny, so an empty set
-    /// would forbid every scenario action. Override `policies` (with a
-    /// default-deny [`PolicySet`](crate::PolicySet) plus your rules) when the
-    /// authorization behavior itself is what the scenario asserts.
+    /// The builder starts **permissive** — the sandbox exercises side effects,
+    /// and the domain's operation gate is default-deny, so an empty set would
+    /// forbid every scenario action. Call
+    /// [`policies`](crate::DomainBuilder::policies) when the authorization
+    /// behaviour itself is what the scenario asserts.
     ///
     /// Each call builds a fresh id generator from the same seed — use one
-    /// config per scenario so id sequences stay reproducible.
-    pub fn config(&self) -> DomainConfig {
-        DomainConfig {
-            clock: self.clock.clone(),
-            id_generator: Arc::new(SeededIdGenerator::new(self.seed)),
-            event_handlers: vec![Arc::new(
+    /// builder per scenario so id sequences stay reproducible.
+    pub fn builder(&self) -> crate::DomainBuilder {
+        crate::Domain::builder()
+            .clock(self.clock.clone())
+            .id_generator(Arc::new(SeededIdGenerator::new(self.seed)))
+            .event_handler(Arc::new(
                 RecordingHandler::new(self.effects.clone()).with_faults(self.faults.clone()),
-            )],
-            policies: crate::policy::PolicySet::permissive(),
-            ..DomainConfig::default()
-        }
+            ))
+            .permissive()
     }
 
     /// A context over a fresh in-memory store whose every call is recorded and
@@ -237,7 +233,7 @@ impl Sandbox {
     /// # use ash_domain::sandbox::Sandbox;
     /// let sb = Sandbox::new();
     /// let audit = Arc::new(AuditExtension::new(sb.audit_backend()));
-    /// // DomainConfig { extensions: vec![audit], ..sb.config() }
+    /// // sb.builder().extension(audit).build()
     /// ```
     #[cfg(feature = "audit")]
     pub fn audit_backend(&self) -> Arc<RecordingAuditBackend> {

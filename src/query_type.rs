@@ -1,6 +1,6 @@
 //! Typed queries — a `read` reached through [`Domain::query`](crate::Domain::query).
 //!
-//! The ordinary read path ([`Domain::handle_action`](crate::Domain::handle_action)) returns rows of
+//! The ordinary read path ([`Domain::run`](crate::Domain::run)) returns rows of
 //! the resource being read, shaped by a [`Query`](crate::Query) the core knows how
 //! to translate. Sometimes you want a read whose **result is a custom shape** — a
 //! projection, a join, a rolled-up aggregation that isn't any one stored resource.
@@ -148,10 +148,12 @@ mod tests {
     use crate::attribute::Attribute;
     use crate::context::{Context, Store};
     use crate::datalayer::{DataLayer, memory::InMemoryDataLayer};
+    use crate::domain::DomainConfig;
     use crate::error::{Error, Result};
     use crate::policy::{Decision, Policy, PolicySet, ScopedPolicy};
+    use crate::resource::erase;
     use crate::value::{Record, Value};
-    use crate::{Domain, DomainConfig, DomainContext, Resource, erase};
+    use crate::{Domain, DomainContext, Resource};
 
     use super::TypedQuery;
 

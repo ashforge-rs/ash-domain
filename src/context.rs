@@ -226,8 +226,8 @@ fn downcast_owned<T: 'static>(boxed: Box<dyn Any + Send + Sync>) -> Option<T> {
 /// Where an [`Extensions`] bag on a [`Context`] is *request-scoped* (one unit of
 /// work), a `DomainContext` holds the long-lived handles a domain and its
 /// handlers reuse across every operation: an HTTP client, a database or cache
-/// pool, a message-bus producer, an external policy-service client. It is passed
-/// to [`Domain::new`](crate::Domain::new) and stored there.
+/// pool, a message-bus producer, an external policy-service client. Register
+/// them with [`DomainBuilder::client`](crate::DomainBuilder::client).
 ///
 /// Clients are keyed by type (the same primitive as [`Extensions`]), so there is
 /// **at most one client per type** and handler code retrieves one with no string
@@ -584,7 +584,7 @@ impl<B> Context<B> {
 
     /// Opt this unit of work into reading **across all tenants**, dropping the
     /// tenant predicate the domain would otherwise fold into a
-    /// [`read`](crate::Domain::handle_action) of a tenant-scoped resource.
+    /// [`read`](crate::Domain::run) of a tenant-scoped resource.
     ///
     /// This is the deliberate, auditable seam for a global/admin read — the *only*
     /// sanctioned way past tenant scoping, so such a read is a visible call at the

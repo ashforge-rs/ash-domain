@@ -65,13 +65,13 @@
 //!
 //! ```no_run
 //! use std::sync::Arc;
-//! use ash_domain::{Domain, DomainConfig, DomainContext};
+//! use ash_domain::{Domain};
 //! use ash_domain::flare::{DomainWorker, CloseSignal};
 //! use ash_flare::{SupervisorSpec, SupervisorHandle, RestartPolicy};
 //!
 //! # async fn serve_one_request(_d: &Domain) -> ash_domain::Result<()> { Ok(()) }
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let domain = Domain::new(DomainConfig::default(), DomainContext::new());
+//! let domain = Domain::builder().build();
 //!
 //! // The serve closure: called with the live domain and a shutdown signal.
 //! // It owns whatever "serving" means for you; return when the signal fires.
@@ -372,7 +372,8 @@ impl ash_flare::Worker for DomainWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DomainConfig, DomainContext};
+    use crate::DomainContext;
+    use crate::domain::DomainConfig;
     use std::sync::atomic::AtomicUsize;
 
     fn test_domain() -> Domain {

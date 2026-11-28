@@ -19,7 +19,7 @@ use std::any::Any;
 
 use async_trait::async_trait;
 
-use crate::action::{ActionResult, Changeset};
+use crate::action::{ActionOutcome, Changeset};
 use crate::error::Result;
 use crate::query::Query;
 use crate::value::Record;
@@ -147,7 +147,7 @@ pub trait Extension: Send + Sync {
     /// **not retried**; at-least-once delivery of the side effect (an outbox) is a
     /// consumer concern. Events are emitted post-commit, best-effort, after every
     /// extension's `after_action` returns `Ok`.
-    async fn after_action(&self, changeset: &Changeset, result: &mut ActionResult) -> Result<()> {
+    async fn after_action(&self, changeset: &Changeset, result: &mut ActionOutcome) -> Result<()> {
         let _ = (changeset, result);
         Ok(())
     }

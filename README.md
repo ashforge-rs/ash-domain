@@ -27,7 +27,7 @@ cargo add ash-domain
 use std::sync::Arc;
 
 use ash_domain::datalayer::memory::InMemoryDataLayer;
-use ash_domain::{Context, Domain, Query, Record, Resource, Result};
+use ash_domain::{Context, Domain, Record, Resource, Result};
 
 #[derive(Resource, Default, Debug)]
 #[resource(name = "note")]
@@ -42,8 +42,10 @@ async fn run() -> Result<()> {
     let domain = Domain::builder().register::<Note>().permissive().build();
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 
-    let note = Note::create(&domain, &mut ctx, Record::from_iter([("title", "buy milk")])).await?;
-    let all = Note::read(&domain, &mut ctx, Query::new("note")).await?;
+    let note = domain
+        .create::<Note>(&mut ctx, Record::from_iter([("title", "buy milk")]))
+        .await?;
+    let all = domain.read::<Note>(&ctx).await?;
 
     println!("{} of {} notes", note.title, all.len());
     Ok(())

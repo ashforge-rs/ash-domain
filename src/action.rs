@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use crate::context::Store;
 use crate::error::Result;
 use crate::query::Query;
-use crate::value::{FromRecord, IntoRecord, Record, Value};
+use crate::value::{FromRecord, Record, Value};
 
 /// The kind of an action — which operation it performs.
 ///
@@ -347,20 +347,7 @@ impl Changeset {
     }
 }
 
-/// The result of a successfully executed action.
-#[derive(Clone, Debug)]
-pub enum ActionResult {
-    /// A single record (insert/update write, read-one).
-    Record(Record),
-    /// Multiple records (read).
-    Records(Vec<Record>),
-    /// A generic action's return value.
-    Value(Value),
-    /// No result (delete write).
-    None,
-}
-
-/// The input to [`Domain::handle_action`](crate::Domain::handle_action) — the
+/// The input to [`Domain::run`](crate::Domain::run) — the
 /// unified entry point for running any action by name.
 ///
 /// A single call site can drive a create, read, update, destroy, or generic
@@ -414,67 +401,25 @@ pub enum ActionInput {
 }
 
 impl ActionInput {
-    /// Input for a **create**: params, no target id.
+    /// Input for a **create**: the new record's params.
     ///
-    /// Fallible: [`IntoRecord`] now returns a [`Result`] so an out-of-`i64`-range
-    /// integer field fails loudly rather than silently truncating (see
-    /// [`IntoRecord`]). For a params source that cannot fail — a [`Record`] built
-    /// by hand — the `Err` arm is unreachable.
-    pub fn create(params: impl IntoRecord) -> Result<Self> {
-        Ok(Self::Params {
-            id: None,
-            params: params.into_record()?,
-        })
-    }
-
-    /// Input for a **create** from a plain [`Record`] — the infallible sibling
-    /// of [`create`](ActionInput::create). A `Record` is already the neutral
-    /// form, so there is no conversion to fail and no `?`/`unwrap()` at the
-    /// call site.
-    pub fn create_record(params: Record) -> Self {
+    /// For a typed struct, convert it first with
+    /// [`into_record`](crate::IntoRecord::into_record) — or use
+    /// [`Domain::create`](crate::Domain::create), which takes it directly.
+    pub fn create(params: Record) -> Self {
         Self::Params { id: None, params }
     }
 
     /// Input for a **batch create**: one param bag per row.
     ///
-    /// Fallible for the same reason as [`create`](ActionInput::create) — a row
-    /// whose conversion fails takes the whole batch with it, before any row is
-    /// staged, let alone persisted.
-    ///
     /// The batch is bounded: a domain refuses more rows than
-    /// [`DomainConfig::max_batch`](crate::DomainConfig::max_batch) allows.
-    pub fn create_many<I, T>(rows: I) -> Result<Self>
-    where
-        I: IntoIterator<Item = T>,
-        T: IntoRecord,
-    {
-        Ok(Self::Batch {
-            rows: rows
-                .into_iter()
-                .map(IntoRecord::into_record)
-                .collect::<Result<Vec<_>>>()?,
-        })
-    }
-
-    /// Input for a **batch create** from plain [`Record`]s — the infallible
-    /// sibling of [`create_many`](ActionInput::create_many).
-    pub fn create_many_records(rows: Vec<Record>) -> Self {
+    /// [`DomainBuilder::max_batch`](crate::DomainBuilder::max_batch) allows.
+    pub fn create_many(rows: Vec<Record>) -> Self {
         Self::Batch { rows }
     }
 
-    /// Input for an **update**: params applied to the record `id`. Fallible for
-    /// the same reason as [`create`](ActionInput::create).
-    pub fn update(id: impl Into<Value>, params: impl IntoRecord) -> Result<Self> {
-        Ok(Self::Params {
-            id: Some(id.into()),
-            params: params.into_record()?,
-        })
-    }
-
-    /// Input for an **update** from a plain [`Record`] — the infallible sibling
-    /// of [`update`](ActionInput::update), for the same reason as
-    /// [`create_record`](ActionInput::create_record).
-    pub fn update_record(id: impl Into<Value>, params: Record) -> Self {
+    /// Input for an **update**: `params` applied to the record `id`.
+    pub fn update(id: impl Into<Value>, params: Record) -> Self {
         Self::Params {
             id: Some(id.into()),
             params,
@@ -496,24 +441,14 @@ impl ActionInput {
         }
     }
 
-    /// Input for a **generic** action: its params (use [`Self::create`]'s empty
-    /// form, or pass an empty record for a param-less handler). Fallible for the
-    /// same reason as [`create`](ActionInput::create).
-    pub fn generic(input: impl IntoRecord) -> Result<Self> {
-        Ok(Self::Params {
-            id: None,
-            params: input.into_record()?,
-        })
-    }
-
-    /// Input for a **generic** action from a plain [`Record`] — the infallible
-    /// sibling of [`generic`](ActionInput::generic).
-    pub fn generic_record(params: Record) -> Self {
+    /// Input for a **generic** action: its params (an empty [`Record`] for a
+    /// param-less handler).
+    pub fn generic(params: Record) -> Self {
         Self::Params { id: None, params }
     }
 }
 
-/// The result of [`Domain::handle_action`](crate::Domain::handle_action).
+/// The result of [`Domain::run`](crate::Domain::run).
 ///
 /// One enum spans every action shape: a write yields a [`Record`](ActionOutcome::Record),
 /// a read yields [`Records`](ActionOutcome::Records), a generic action a
@@ -682,7 +617,7 @@ pub trait Validation: Send + Sync {
 ///
 /// A generic action is any operation that isn't plain CRUD. The handler gets the
 /// [`Changeset`] (its input params and the actor) and an optional [`Store`]. When
-/// run through [`Domain::handle_action`](crate::Domain::handle_action) the store is
+/// run through [`Domain::run`](crate::Domain::run) the store is
 /// always `Some` — a generic action receives the context's persistence backend and
 /// may read or write; the `Option` remains for hand-built handler contexts that
 /// supply no store.

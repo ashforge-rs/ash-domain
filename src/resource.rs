@@ -14,8 +14,7 @@
 //!   lets it be resolved by type at the call site.
 //! * [`ErasedResource`] — the **object-safe** side the [`Domain`](crate::Domain)
 //!   stores for introspection. It is blanket-implemented for every `Resource`
-//!   via [`ResourceHandle`]; you never implement it by hand. Turn a `Resource`
-//!   type into one with [`erase`].
+//!   via [`ResourceHandle`]; you never implement it by hand.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -86,7 +85,8 @@ pub struct Through {
 
 /// A read row together with the relationships loaded alongside it.
 ///
-/// Returned by [`Domain::read_loaded`](crate::Domain::read_loaded). Because the
+/// Returned by a [`Domain::read`](crate::Domain::read) that loads relationships
+/// ([`ReadRequest::load`](crate::ReadRequest::load)). Because the
 /// flat [`Record`](crate::Record) / [`Value`](crate::Value) representation has no
 /// nested variant, loaded relations live *beside* the row rather than inside it:
 /// [`row`](Loaded::row) is the resource's own [`Data`](Resource::Data), and
@@ -221,9 +221,9 @@ pub trait Embeddable {
 /// an associated const, the schema comes from associated functions, and
 /// [`Data`](Resource::Data) is the concrete row type an action reads and writes.
 ///
-/// Register the type with a [`Domain`](crate::Domain) (via [`erase`]) and drive
-/// it by naming it: `domain.handle_action::<Note>(&mut ctx, "create", ActionInput::create(params))`. A typo
-/// in the resource is a compile error, not a runtime one.
+/// Register the type with [`DomainBuilder::register`](crate::DomainBuilder::register)
+/// and drive it by naming it: `domain.create::<Note>(&mut ctx, note)`. A typo in
+/// the resource is a compile error, not a runtime one.
 ///
 /// A resource that does not want a typed row keeps the dynamic [`Record`] as its
 /// `Data` — the identity [`FromRecord`]/[`IntoRecord`] impls make that a no-op:
@@ -317,7 +317,7 @@ pub trait Resource: Send + Sync + 'static {
     ///
     /// Like [`primary_key`](Resource::primary_key), the version is identified
     /// **by name** rather than by a flag on the attribute. The named attribute
-    /// must be declared and integer-typed; [`Domain::try_new`](crate::Domain::try_new)
+    /// must be declared and integer-typed; building the domain
     /// rejects a resource where it is missing or the wrong type, so a typo fails
     /// at construction rather than silently disabling the protection.
     ///
@@ -352,7 +352,7 @@ pub trait Resource: Send + Sync + 'static {
 /// It mirrors [`Resource`]'s schema methods but takes `&self`, so it can live
 /// behind `Arc<dyn ErasedResource>`. It is blanket-implemented for every
 /// `Resource` (through [`ResourceHandle`]) and is **never** implemented by hand;
-/// obtain one with [`erase`].
+/// [`Domain::resource`](crate::Domain::resource) hands one out.
 pub trait ErasedResource: Send + Sync {
     /// The resource's unique name.
     fn name(&self) -> &str;
@@ -379,8 +379,7 @@ pub trait ErasedResource: Send + Sync {
 }
 
 /// A zero-sized carrier that turns a static [`Resource`] type into an
-/// object-safe [`ErasedResource`]. You do not name it directly — [`erase`]
-/// produces one.
+/// object-safe [`ErasedResource`]. You do not name it directly.
 pub struct ResourceHandle<R>(PhantomData<fn() -> R>);
 
 impl<R: Resource> ErasedResource for ResourceHandle<R> {
@@ -416,25 +415,8 @@ impl<R: Resource> ErasedResource for ResourceHandle<R> {
     }
 }
 
-/// Erase a [`Resource`] type into an `Arc<dyn ErasedResource>` for registration
-/// in a [`DomainConfig`](crate::domain::DomainConfig).
-///
-/// ```
-/// use ash_domain::{erase, Record, Resource};
-/// # use ash_domain::action::ActionDef;
-/// # use ash_domain::attribute::Attribute;
-/// struct Note;
-/// impl Resource for Note {
-///     const NAME: &'static str = "note";
-///     type Data = Record;
-///     fn attributes() -> Vec<Attribute> { vec![Attribute::scalar::<String>("id")] }
-///     fn actions() -> Vec<ActionDef> { vec![ActionDef::read("read")] }
-/// }
-///
-/// let handle = erase::<Note>();
-/// assert_eq!(handle.name(), "note");
-/// ```
-pub fn erase<R: Resource>() -> Arc<dyn ErasedResource> {
+/// Erase a resource type into the registry's object form.
+pub(crate) fn erase<R: Resource>() -> Arc<dyn ErasedResource> {
     Arc::new(ResourceHandle::<R>(PhantomData))
 }
 

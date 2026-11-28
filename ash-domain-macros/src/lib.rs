@@ -18,24 +18,22 @@
 //! }
 //! ```
 //!
-//! The generated code is three impls plus a typed method set, resolved by type:
+//! The generated code is three impls:
 //!
 //! * `impl ash_domain::Resource` — the resource name (from `#[resource(name =
 //!   "…")]`, defaulting to the lower-cased type name), one [`Attribute`] per
 //!   field (its type inferred from the Rust type and refined by
 //!   `#[attribute(...)]`), a default set of CRUD actions, and `type Data =
-//!   Self`.
-//! * `impl ash_domain::FromRecord` / `impl ash_domain::IntoRecord` — field-by-field
-//!   conversions between the struct and the neutral `Record`, so the typed
-//!   `Note::create` hands back a typed `Note`.
-//! * Typed action methods — `Note::create` / `read` / `get` / `update` /
-//!   `destroy`, each wrapping the single `Domain::handle_action` entry point and
-//!   projecting its outcome back into the typed row (`get` fetches one row by
-//!   primary key, as an authorized read). Declare **custom actions** with a repeatable
+//!   Self`. Declare **custom actions** with a repeatable
 //!   `#[action(update, name = "completed")]` (kinds: `create` / `update` /
-//!   `destroy` / `read`) and the derive emits the matching `ActionDef` and a
-//!   `Note::completed(…)` method; the action's behavior is attached separately as
-//!   a `Change`, since the attribute only *declares* it.
+//!   `destroy` / `read`).
+//! * `impl ash_domain::FromRecord` / `impl ash_domain::IntoRecord` — field-by-field
+//!   conversions between the struct and the neutral `Record`, so
+//!   `domain.create::<Note>(…)` takes and returns a typed `Note`.
+//!
+//! Run actions through the `Domain`: `domain.create::<Note>(&mut ctx, note)`,
+//! `domain.read::<Note>(&ctx)`, and `domain.run::<Note>(&mut ctx, "completed",
+//! input)` for a custom action.
 //!
 //! Hand-write the impls when you need generic actions (which carry a handler) or
 //! bespoke pipelines beyond what `#[action(...)]` declares.
@@ -142,7 +140,7 @@ fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::To
     // repeatable attributes).
     let relationship_tokens = parse_relationships(&input.attrs)?;
     let aggregate_tokens = parse_aggregates(&input.attrs)?;
-    let (custom_action_defs, custom_action_methods) = parse_custom_actions(&input.attrs, ident)?;
+    let custom_action_defs = parse_custom_actions(&input.attrs)?;
 
     let fields = named_fields(&input, "Resource")?;
     let (attribute_tokens, from_fields, into_fields, primary_key_name) = build_fields(fields)?;
@@ -174,136 +172,12 @@ fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::To
         }
     });
 
-    // Typed code interface: one associated fn per default CRUD action, the action
-    // name baked in, dispatching through the single `Domain::handle_action` entry
-    // point and projecting its raw-record outcome back into the typed row. This
-    // wraps the string-based API so the resource and action are both compile-checked
-    // at the call site. A read-only projection has no write verbs, so it gets no
-    // typed interface (it's read through `Domain::query`, not these CRUD helpers).
-    let typed_interface = match actions {
-        ActionSet::ReadOnly => quote!(),
-        ActionSet::Crud => quote! {
-        impl #impl_generics #ident #ty_generics #where_clause {
-            /// Create a record through the `create` action, returning the typed row.
-            pub async fn create(
-                __domain: &::ash_domain::Domain,
-                __ctx: &mut ::ash_domain::Context<impl ::ash_domain::Store>,
-                __params: impl ::ash_domain::IntoRecord,
-            ) -> ::ash_domain::Result<Self> {
-                __domain
-                    .handle_action::<Self>(__ctx, "create", ::ash_domain::ActionInput::create(__params)?)
-                    .await?
-                    .into_data::<Self>()
-            }
-
-            /// Create several records through the `create` action in one batch,
-            /// returning the typed rows in the order they were given.
-            ///
-            /// Every row runs the whole per-row pipeline and nothing is
-            /// persisted until all of them pass, so one denied or invalid row
-            /// persists none of the batch. The batch size is bounded by the
-            /// domain's `max_batch`.
-            pub async fn create_many<__I, __T>(
-                __domain: &::ash_domain::Domain,
-                __ctx: &mut ::ash_domain::Context<impl ::ash_domain::Store>,
-                __rows: __I,
-            ) -> ::ash_domain::Result<::std::vec::Vec<Self>>
-            where
-                __I: ::core::iter::IntoIterator<Item = __T>,
-                __T: ::ash_domain::IntoRecord,
-            {
-                __domain
-                    .handle_action::<Self>(
-                        __ctx,
-                        "create",
-                        ::ash_domain::ActionInput::create_many(__rows)?,
-                    )
-                    .await?
-                    .into_data_vec::<Self>()
-            }
-
-            /// Read records through the `read` action.
-            pub async fn read(
-                __domain: &::ash_domain::Domain,
-                __ctx: &mut ::ash_domain::Context<impl ::ash_domain::Store>,
-                __query: ::ash_domain::Query,
-            ) -> ::ash_domain::Result<::std::vec::Vec<Self>> {
-                __domain
-                    .handle_action::<Self>(__ctx, "read", ::ash_domain::ActionInput::read(__query))
-                    .await?
-                    .into_data_vec::<Self>()
-            }
-
-            /// Fetch a single record by primary-key value, or `None` if no such
-            /// row is visible.
-            ///
-            /// This is a **read** by primary key: it runs the `read` action, so it
-            /// is authorized, tenant-scoped, and redacted exactly like any other
-            /// read — never a raw storage `get` that would bypass the gate. It
-            /// issues an `in` filter on the primary key (`primary_key ∈ [id]`), which
-            /// every data layer must honour, and returns the first matching row.
-            pub async fn get(
-                __domain: &::ash_domain::Domain,
-                __ctx: &mut ::ash_domain::Context<impl ::ash_domain::Store>,
-                __id: impl ::std::convert::Into<::ash_domain::Value>,
-            ) -> ::ash_domain::Result<::std::option::Option<Self>> {
-                let __query = ::ash_domain::Query::key_set(
-                    <Self as ::ash_domain::Resource>::NAME,
-                    <Self as ::ash_domain::Resource>::primary_key(),
-                    ::std::vec![__id.into()],
-                );
-                ::std::result::Result::Ok(Self::read(__domain, __ctx, __query).await?.into_iter().next())
-            }
-
-            /// Update the record `__id` through the `update` action.
-            pub async fn update(
-                __domain: &::ash_domain::Domain,
-                __ctx: &mut ::ash_domain::Context<impl ::ash_domain::Store>,
-                __id: ::ash_domain::Value,
-                __params: impl ::ash_domain::IntoRecord,
-            ) -> ::ash_domain::Result<Self> {
-                __domain
-                    .handle_action::<Self>(__ctx, "update", ::ash_domain::ActionInput::update(__id, __params)?)
-                    .await?
-                    .into_data::<Self>()
-            }
-
-            /// Destroy the record `__id` through the `destroy` action.
-            pub async fn destroy(
-                __domain: &::ash_domain::Domain,
-                __ctx: &mut ::ash_domain::Context<impl ::ash_domain::Store>,
-                __id: ::ash_domain::Value,
-            ) -> ::ash_domain::Result<()> {
-                __domain
-                    .handle_action::<Self>(__ctx, "destroy", ::ash_domain::ActionInput::destroy(__id))
-                    .await?;
-                ::std::result::Result::Ok(())
-            }
-        }
-        },
-    };
-
     // The resource's full action list: the set's defaults plus any declared
     // custom actions.
     let mut action_defs = actions.action_defs();
     action_defs.extend(custom_action_defs);
 
-    // Typed methods for custom actions go in their own `impl` block so a read-only
-    // resource (no CRUD typed interface) can still declare custom read actions.
-    let custom_interface = if custom_action_methods.is_empty() {
-        quote!()
-    } else {
-        quote! {
-            impl #impl_generics #ident #ty_generics #where_clause {
-                #(#custom_action_methods)*
-            }
-        }
-    };
-
     Ok(quote! {
-        #typed_interface
-        #custom_interface
-
         impl #impl_generics ::ash_domain::resource::Resource for #ident #ty_generics #where_clause {
             const NAME: &'static str = #resource_name;
             type Data = Self;
@@ -1481,20 +1355,15 @@ enum CustomKind {
 ///
 /// The attribute is *declarative*: it names the action and its shape so the derive
 /// can emit the matching [`ActionDef`] and a compile-checked typed method that
-/// dispatches through `Domain::handle_action`. The action's **behavior** (e.g. the
+/// dispatches through `Domain::run`. The action's **behavior** (e.g. the
 /// `Change` that sets `completed = true`) is attached separately as explicit code —
 /// the derive declares, it does not implement.
 ///
 /// Generic actions are deliberately *not* declarable here: a generic action needs
 /// its handler at declaration time, so it stays on the hand-written `actions()`
-/// path. Returns `(action_defs, typed_methods)`.
-#[allow(clippy::type_complexity)]
-fn parse_custom_actions(
-    attrs: &[syn::Attribute],
-    ident: &syn::Ident,
-) -> syn::Result<(Vec<proc_macro2::TokenStream>, Vec<proc_macro2::TokenStream>)> {
+/// path. Returns the action definitions.
+fn parse_custom_actions(attrs: &[syn::Attribute]) -> syn::Result<Vec<proc_macro2::TokenStream>> {
     let mut defs = Vec::new();
-    let mut methods = Vec::new();
 
     for attr in attrs {
         if !attr.path().is_ident("action") {
@@ -1529,11 +1398,6 @@ fn parse_custom_actions(
                 "`action` requires a kind (`create`, `update`, `destroy`, or `read`)",
             )
         })?;
-        // The generated method carries the action name; it must be a valid Rust
-        // identifier so the caller can write `Note::completed(…)`.
-        let method_ident = syn::Ident::new(&name, ident.span());
-
-        // Every write kind declares a `write` ActionDef; read declares `read`.
         let def = match kind {
             CustomKind::Read => quote!(::ash_domain::action::ActionDef::read(#name)),
             CustomKind::Create => quote!(::ash_domain::action::ActionDef::create(#name)),
@@ -1541,66 +1405,9 @@ fn parse_custom_actions(
             CustomKind::Destroy => quote!(::ash_domain::action::ActionDef::destroy(#name)),
         };
         defs.push(def);
-
-        let method = match kind {
-            CustomKind::Create => quote! {
-                #[doc = concat!("Run the custom `", #name, "` action, returning the typed row.")]
-                pub async fn #method_ident(
-                    __domain: &::ash_domain::Domain,
-                    __ctx: &mut ::ash_domain::Context<impl ::ash_domain::Store>,
-                    __params: impl ::ash_domain::IntoRecord,
-                ) -> ::ash_domain::Result<Self> {
-                    __domain
-                        .handle_action::<Self>(__ctx, #name, ::ash_domain::ActionInput::create(__params)?)
-                        .await?
-                        .into_data::<Self>()
-                }
-            },
-            CustomKind::Update => quote! {
-                #[doc = concat!("Run the custom `", #name, "` action on record `__id`, returning the typed row.")]
-                pub async fn #method_ident(
-                    __domain: &::ash_domain::Domain,
-                    __ctx: &mut ::ash_domain::Context<impl ::ash_domain::Store>,
-                    __id: ::ash_domain::Value,
-                    __params: impl ::ash_domain::IntoRecord,
-                ) -> ::ash_domain::Result<Self> {
-                    __domain
-                        .handle_action::<Self>(__ctx, #name, ::ash_domain::ActionInput::update(__id, __params)?)
-                        .await?
-                        .into_data::<Self>()
-                }
-            },
-            CustomKind::Destroy => quote! {
-                #[doc = concat!("Run the custom `", #name, "` action on record `__id`.")]
-                pub async fn #method_ident(
-                    __domain: &::ash_domain::Domain,
-                    __ctx: &mut ::ash_domain::Context<impl ::ash_domain::Store>,
-                    __id: ::ash_domain::Value,
-                ) -> ::ash_domain::Result<()> {
-                    __domain
-                        .handle_action::<Self>(__ctx, #name, ::ash_domain::ActionInput::destroy(__id))
-                        .await?;
-                    ::std::result::Result::Ok(())
-                }
-            },
-            CustomKind::Read => quote! {
-                #[doc = concat!("Run the custom `", #name, "` read action.")]
-                pub async fn #method_ident(
-                    __domain: &::ash_domain::Domain,
-                    __ctx: &mut ::ash_domain::Context<impl ::ash_domain::Store>,
-                    __query: ::ash_domain::Query,
-                ) -> ::ash_domain::Result<::std::vec::Vec<Self>> {
-                    __domain
-                        .handle_action::<Self>(__ctx, #name, ::ash_domain::ActionInput::read(__query))
-                        .await?
-                        .into_data_vec::<Self>()
-                }
-            },
-        };
-        methods.push(method);
     }
 
-    Ok((defs, methods))
+    Ok(defs)
 }
 
 /// Read a `name = "value"` string from a nested-meta entry.

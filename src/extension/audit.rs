@@ -38,7 +38,7 @@ use std::sync::Arc;
 use ash_log::{AuditBackend, AuditEvent, AuditEventType, AuditResult};
 use async_trait::async_trait;
 
-use crate::action::{ActionResult, Changeset};
+use crate::action::{ActionOutcome, Changeset};
 use crate::error::Result;
 use crate::extension::Extension;
 use crate::value::{Record, Value};
@@ -177,7 +177,7 @@ impl Extension for AuditExtension {
         "audit"
     }
 
-    async fn after_action(&self, changeset: &Changeset, result: &mut ActionResult) -> Result<()> {
+    async fn after_action(&self, changeset: &Changeset, result: &mut ActionOutcome) -> Result<()> {
         // `after_action` runs only once the action is persisted, so the outcome
         // is a success from the audit trail's point of view; a failed action
         // returns `Err` before reaching here.
@@ -271,7 +271,7 @@ mod tests {
         cs.actor = Some(actor("alice@example.com"));
         cs.data.insert("status", "closed");
 
-        let mut result = ActionResult::None;
+        let mut result = ActionOutcome::Unit;
         ext.after_action(&cs, &mut result).await.unwrap();
 
         let events = backend.events.lock().unwrap();
@@ -290,7 +290,7 @@ mod tests {
         let backend = Arc::new(CapturingBackend::default());
         let ext = AuditExtension::new(backend.clone()).for_resource("account");
 
-        let mut result = ActionResult::None;
+        let mut result = ActionOutcome::Unit;
         let cs = Changeset::new("note", "create", ActionKind::Create, Record::new());
         ext.after_action(&cs, &mut result).await.unwrap();
 

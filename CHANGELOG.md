@@ -67,6 +67,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   **Migration:** build the push-down from `query.filter` (which holds
   `group_by IN (keys)` and the tenant predicate) and `query.resource`.
 
+- **One way to run actions.** `Domain::create::<R>`, `create_many`, `update` and
+  `destroy` run the first action of that kind the resource declares (no longer
+  the literal names `"create"` / `"update"` / `"destroy"`); `Domain::read::<R>`
+  is the read builder; `Domain::run::<R>` (formerly `handle_action`) runs any
+  action by name. Removed: `Domain::bind` / `Bound`, and the methods
+  `#[derive(Resource)]` generated on the type (`Note::create`, `Note::read`,
+  `Note::get`, `Note::update`, `Note::destroy`, `Note::create_many`, and one per
+  custom action). `Domain::read_authorized` / `read_loaded` are no longer
+  public; use `read(..).with_report()` / `.load(..)`.
+- **One way to build a domain.** `Domain::builder()` only: `DomainConfig`,
+  `Domain::new`, `Domain::try_new`, `erase` and `DomainBuilder::into_parts` are
+  no longer public. `DomainBuilder::closable_client` registers a client that
+  `Domain::close` shuts down. `Sandbox::config()` is now `Sandbox::builder()`.
+- `ActionInput` has one constructor per operation, taking a `Record`:
+  `create`, `create_many`, `update`, `destroy`, `read`, `generic`. The `_record`
+  variants and the fallible `impl IntoRecord` forms are removed — the typed
+  verbs take `impl IntoRecord` directly.
+- `ActionResult` is merged into `ActionOutcome` (`ActionResult::None` is
+  `ActionOutcome::Unit`); `Extension::after_action` receives `&mut ActionOutcome`.
+
+  **Migration:** `Note::create(&domain, &mut ctx, x)` → `domain.create::<Note>(&mut ctx, x)`;
+  `Note::get(&domain, &mut ctx, id)` → `domain.read::<Note>(&ctx).get(id)`;
+  `Note::completed(&domain, &mut ctx, id, p)` →
+  `domain.run::<Note>(&mut ctx, "completed", ActionInput::update(id, p.into_record()?))`;
+  `domain.handle_action` → `domain.run`;
+  `Domain::new(DomainConfig { resources: vec![erase::<A>()], policies, .. }, ctx)` →
+  `Domain::builder().register::<A>().policies(policies).build()`.
+
 ### Security
 
 - Fixed an authorization bypass: because write actions did not declare their

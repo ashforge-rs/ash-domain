@@ -7,7 +7,7 @@
 //! a `"{resource}-{n}"` string — the core neither knows nor cares about UUIDs.
 //! Swap in your own (a UUID/ULID generator, a seeded/deterministic one for
 //! reproducible runs, snowflake ids, a database sequence, …) by setting
-//! [`DomainConfig::id_generator`](crate::DomainConfig::id_generator).
+//! [`DomainBuilder::id_generator`](crate::DomainBuilder::id_generator).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -16,7 +16,7 @@ use crate::value::Value;
 /// Mints primary-key values for new records whose input omitted the key.
 ///
 /// Registered on a [`Domain`](crate::Domain) via
-/// [`DomainConfig`](crate::DomainConfig) (default: [`DefaultIdGenerator`]).
+/// [`DomainBuilder::id_generator`](crate::DomainBuilder::id_generator) (default: [`DefaultIdGenerator`]).
 /// Implement it to take full control of key generation — nothing about the core
 /// is tied to any particular id shape.
 pub trait IdGenerator: Send + Sync {

@@ -13,37 +13,38 @@ use crate::action::ActionKind;
 use crate::context::{Context, Store};
 use crate::error::{Error, Result};
 use crate::filter::Filter;
-use crate::policy::{AuthorizedRead, Decision, ReadReport};
+use crate::policy::{Decision, ReadReport};
 use crate::query::Query;
 use crate::resource::{Cardinality, Relationship, Resource};
 use crate::trace::{trace_event, trace_span};
 use crate::value::{FromRecord, Record, Value};
 
-use super::{Domain, find_action, reject_unresolved_read_requests};
+use super::{Domain, find_action};
 
 impl Domain {
-    /// Like [`read`](Domain::handle_action), but also returns the [`ReadReport`] naming
+    /// Like [`read`](Domain::run), but also returns the [`ReadReport`] naming
     /// every attribute an [attribute-read](crate::PolicyCheck::AttributeRead)
     /// policy redacted (and why), so the caller can hide, mask, or annotate the
     /// nulled fields on its own terms.
     ///
-    /// Like `handle_action`, this path resolves no `load`/`aggregates`/`computed`
+    /// Like `run`, this path resolves no `load`/`aggregates`/`computed`
     /// and rejects a query carrying them; use [`Domain::read`] with
     /// [`with_report`](crate::ReadRequest::with_report) to combine loads with the
     /// report.
-    pub async fn read_authorized<R: Resource>(
+    #[cfg(test)]
+    pub(crate) async fn read_authorized<R: Resource>(
         &self,
         ctx: &Context<impl Store>,
         action: &str,
         query: Query,
-    ) -> Result<AuthorizedRead<R::Data>> {
-        reject_unresolved_read_requests(action, &query)?;
+    ) -> Result<crate::policy::AuthorizedRead<R::Data>> {
+        super::reject_unresolved_read_requests(action, &query)?;
         let (records, _, report) = self.read_records::<R>(ctx, action, query).await?;
         let rows = records
             .iter()
             .map(R::Data::from_record)
             .collect::<Result<Vec<_>>>()?;
-        Ok(AuthorizedRead { rows, report })
+        Ok(crate::policy::AuthorizedRead { rows, report })
     }
 
     /// Execute a `read` action of `R`, resolving each relationship named in
@@ -92,7 +93,8 @@ impl Domain {
     /// never sees a value an attribute policy hid — and both aggregate and
     /// computed *outputs* are themselves subject to attribute-read policies under
     /// their declared names.
-    pub async fn read_loaded<R: Resource>(
+    #[cfg(test)]
+    pub(crate) async fn read_loaded<R: Resource>(
         &self,
         ctx: &Context<impl Store>,
         action: &str,
@@ -328,7 +330,7 @@ impl Domain {
         }
 
         // A read span of its own: `read_records` is reached both through
-        // `handle_action` (nesting under its span) and directly via
+        // `run` (nesting under its span) and directly via
         // `read`/`read_authorized`/`read_loaded`, so it must carry a span either
         // way. Structure only — the param bag is never captured.
         let _span = trace_span!(
@@ -464,7 +466,7 @@ impl Domain {
     }
 
     /// Run a read that carries no bound of its own under
-    /// [`max_rows`](DomainConfig::max_rows).
+    /// [`max_rows`](DomainBuilder::max_rows).
     ///
     /// The ceiling is applied by asking the layer for **one row more** than it
     /// allows: if that extra row comes back, the result set genuinely exceeded
@@ -742,7 +744,7 @@ impl Domain {
     }
 
     /// Refuse a load path deeper than
-    /// [`DomainConfig::max_load_depth`](crate::DomainConfig::max_load_depth),
+    /// [`DomainBuilder::max_load_depth`](crate::DomainBuilder::max_load_depth),
     /// before any nested read runs.
     ///
     /// Depth is relationship hops: `"comments"` is 1, `"comments.author"` is 2.

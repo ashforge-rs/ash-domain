@@ -5,7 +5,7 @@ documented as "out of scope": the core had no transaction / unit-of-work seam, s
 `persist → events` was non-atomic. The seam is now optional on `Store`; event
 delivery stays post-commit and best-effort by design.
 
-**How open question #1 resolved.** Rather than a separate `handle_action_tx` entry
+**How open question #1 resolved.** Rather than a separate `run_tx` entry
 with a `B: Transactional` bound, `begin` is an **optional method on the `Store`
 trait itself** (defaulting to `Ok(None)`), the same shape as `DataLayer`'s
 optional `aggregate` push-down. The one write path checks it; a store that
@@ -105,7 +105,7 @@ fallback.
    Options: (a) a `FromRef`-style projection so `ctx.extract::<Box<dyn Transaction>>`
    … no — transactions aren't cloneable handles. (b) a `Transactional` bound
    discovered by trying to downcast the `Store` — not object-safe-friendly. (c) a
-   separate executor entry (`Domain::handle_action_tx`) taking a `B: Transactional`
+   separate executor entry (`Domain::run_tx`) taking a `B: Transactional`
    bound, mirroring how CRUD already requires `B: Store`. **(c) is the likely
    answer** — it keeps the non-transactional path untouched and the bound honest,
    exactly as `Store` gates persistence today.
