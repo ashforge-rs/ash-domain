@@ -362,7 +362,7 @@ impl<B: Store> Bound<'_, B> {
 
     /// Fetch one record by primary key, or `None`. A `read` under the hood — the
     /// scoped analogue of the derived `R::get`: authorized and redacted like any
-    /// read, issued as the reserved key-set query on the primary key.
+    /// read, issued as an `in` filter on the primary key.
     pub async fn get<R: Resource>(&mut self, id: impl Into<Value>) -> Result<Option<R::Data>> {
         let query = Query::key_set(R::NAME, R::primary_key(), vec![id.into()]);
         Ok(self.read::<R>(query).await?.into_iter().next())

@@ -42,11 +42,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PolicyClient` impl becomes a `Policy` impl with the same body; drop the
   `ClientPolicy::new` wrapper.
 
+- Reads carry a typed `Filter` (`Query::filter`): comparisons, `is_in`,
+  `is_null`, `and` / `or` / `not`, and `Filter::related` for relationship
+  filters, with SQL null semantics. Every `DataLayer` must apply it;
+  `Filter::matches` evaluates it in process. The domain rejects a filter naming
+  an undeclared attribute with `Error::Invalid`. `datalayer::conformance` checks
+  filter support.
+- `Query::params` is now only input for a read action's preparations; data
+  layers ignore it. Removed: `query::reserved` (`__ash_in` / `__ash_relates`),
+  `Query::as_key_set`, `Query::relates`, `Query::relates_filter`, the in-memory
+  layer's `eq` / `sort` / `limit` / `offset` / `cursor` params
+  (`datalayer::memory::params`), and the old param-bag `Filter` struct.
+- `ReadRequest::filter(key, value)` is now `ReadRequest::filter(Filter)`; the old
+  behaviour is `ReadRequest::param(key, value)`.
+
+  **Migration:** a data layer replaces its param interpretation with a
+  translation of `query.filter`, plus `sort` / `after` / `offset` / `limit`.
+  Callers replace `.param("eq", …)`-style filtering with
+  `.filter(Filter::eq(…))`, `.param("limit", n)` with `.limit(n)`, and
+  `Query::relates(r, rel, bag)` with `Query::new(r).filter(Filter::related(rel, f))`.
+
 ### Security
 
 - Fixed an authorization bypass: because write actions did not declare their
   operation, a policy admitting only a create action also let a caller update or
   destroy any row by sending update- or destroy-shaped input to that action.
+- Fixed tenant isolation depending on a data-layer convention: under the
+  `Attribute` tenant strategy, reads were scoped through the in-memory layer's
+  private `eq` param, so a layer that did not implement that convention returned
+  every tenant's rows. The tenant is now a predicate in `Query::filter`, which
+  every layer must apply and `datalayer::conformance` checks.
+- Fixed relationship filters reading the related resource without tenant
+  scoping, which let another tenant's rows decide which rows matched.
+- The SQLite example no longer builds SQL from caller-supplied column names.
 
 ## [0.1.1] — 2026-11-14
 

@@ -2,7 +2,7 @@
 //!
 //! `Resource::get(&domain, &mut ctx, id)` fetches a single row by primary key and
 //! returns it as the typed struct. It is a *read* under the hood — it issues the
-//! reserved key-set query and runs the `read` action — so it must behave like any
+//! primary-key `in` filter and runs the `read` action — so it must behave like any
 //! read: return the row when present, `None` when absent, and **fail closed** for
 //! a caller no policy admits (never leak the row as a fallback).
 //!

@@ -113,7 +113,7 @@ async fn main() -> Result<()> {
     // `"limit"` here is the in-memory layer's convention, not core vocabulary.
     // Reads borrow the context shared (`&ctx`), so they can also run
     // concurrently.
-    let listed: Vec<Todo> = domain.read::<Todo>(&ctx).filter("limit", 10).await?;
+    let listed: Vec<Todo> = domain.read::<Todo>(&ctx).limit(10).await?;
     println!("listed     {} todo(s)", listed.len());
 
     Ok(())

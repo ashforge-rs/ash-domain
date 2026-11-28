@@ -12,46 +12,10 @@ use crate::{ActionDef, Context, Deny, DomainConfig, Query, Record, Resource, Val
 use super::*;
 use crate::action::{ActionInput, Changeset};
 use crate::context::{HandlerContext, Store};
-use crate::datalayer::memory::params as mparams;
 use crate::event::{DomainEvent, EventHandler};
 use crate::extension::Extension;
+use crate::filter::Filter;
 use crate::value::IntoRecord;
-
-/// Build a `sort` param for the in-memory layer: `[[attr, "asc"|"desc"], …]`.
-fn sort_param(keys: &[(&str, &str)]) -> Value {
-    Value::List(
-        keys.iter()
-            .map(|(attr, dir)| Value::List(vec![Value::from(*attr), Value::from(*dir)]))
-            .collect(),
-    )
-}
-
-/// Build an `eq` param (attribute → value) for the in-memory layer.
-fn eq_param(pairs: &[(&str, Value)]) -> Value {
-    Value::Map(
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.clone()))
-            .collect(),
-    )
-}
-
-/// Build a predicate `Record` carrying a single `eq` constraint — the shape a
-/// `reserved::RELATES` filter's inner predicate takes for the in-memory layer.
-fn eq_predicate(attr: &str, value: impl Into<Value>) -> Record {
-    let mut p = Record::new();
-    p.insert(mparams::EQ, eq_param(&[(attr, value.into())]));
-    p
-}
-
-/// Build a `cursor` param `{field, after, dir}` for the in-memory layer.
-fn cursor_param(field: &str, after: impl Into<Value>, dir: &str) -> Value {
-    let mut m = std::collections::BTreeMap::new();
-    m.insert(mparams::CURSOR_FIELD.to_string(), Value::from(field));
-    m.insert(mparams::CURSOR_AFTER.to_string(), after.into());
-    m.insert(mparams::CURSOR_DIR.to_string(), Value::from(dir));
-    Value::Map(m)
-}
 
 #[test]
 fn tracing_gate_toggles_and_is_shared_across_clones() {
@@ -577,9 +541,7 @@ async fn read_loaded_resolves_has_many() {
     .await
     .unwrap();
 
-    let q = Query::new("author")
-        .load(["posts"])
-        .param(mparams::SORT, sort_param(&[("id", "asc")]));
+    let q = Query::new("author").load(["posts"]).sort_asc("id");
     let rows = d.read_loaded::<Author>(&ctx, "read", q).await.unwrap();
 
     assert_eq!(rows.len(), 2);
@@ -634,8 +596,7 @@ async fn read_filters_by_related_predicate() {
     .unwrap();
 
     // Authors who have a post titled "rust" → only a1.
-    let predicate = eq_predicate("title", "rust");
-    let q = Query::relates("author", "posts", predicate);
+    let q = Query::new("author").filter(Filter::related("posts", Filter::eq("title", "rust")));
     let rows = d.read_as::<Author>(&ctx, "read", q).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("name"), Some(&Value::from("Ada")));
@@ -662,8 +623,7 @@ async fn relates_filter_with_empty_match_returns_nothing() {
     .unwrap();
 
     // No post titled "haskell" → no author matches.
-    let predicate = eq_predicate("title", "haskell");
-    let q = Query::relates("author", "posts", predicate);
+    let q = Query::new("author").filter(Filter::related("posts", Filter::eq("title", "haskell")));
     let rows = d.read_as::<Author>(&ctx, "read", q).await.unwrap();
     assert!(rows.is_empty());
 }
@@ -672,8 +632,7 @@ async fn relates_filter_with_empty_match_returns_nothing() {
 async fn relates_filter_unknown_relationship_errors() {
     let d = domain();
     let ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
-    let predicate = eq_predicate("x", 1);
-    let q = Query::relates("author", "ghost", predicate);
+    let q = Query::new("author").filter(Filter::related("ghost", Filter::eq("x", 1)));
     assert!(matches!(
         d.read_as::<Author>(&ctx, "read", q).await,
         Err(Error::Invalid { .. })
@@ -698,13 +657,7 @@ async fn cursor_pages_forward_in_sort_order() {
 
     // First page of 2, ascending by id.
     let page1 = d
-        .read_as::<Author>(
-            &ctx,
-            "read",
-            Query::new("author")
-                .param(mparams::SORT, sort_param(&[("id", "asc")]))
-                .param(mparams::LIMIT, 2),
-        )
+        .read_as::<Author>(&ctx, "read", Query::new("author").sort_asc("id").limit(2))
         .await
         .unwrap();
     assert_eq!(
@@ -721,9 +674,9 @@ async fn cursor_pages_forward_in_sort_order() {
             &ctx,
             "read",
             Query::new("author")
-                .param(mparams::SORT, sort_param(&[("id", "asc")]))
-                .param(mparams::CURSOR, cursor_param("id", "a2", "asc"))
-                .param(mparams::LIMIT, 2),
+                .sort_asc("id")
+                .after(crate::query::Cursor::from_keys(vec![Value::from("a2")]))
+                .limit(2),
         )
         .await
         .unwrap();
@@ -853,13 +806,9 @@ impl Resource for Doc {
                 }
                 Ok(cs)
             }),
-            // prepare_lambda: only-done scope. Binds an `eq` predicate the
-            // in-memory layer understands (done == true).
+            // prepare_lambda: only-done scope.
             ActionDef::read("read").prepare_lambda(|mut q| async move {
-                let mut eq = std::collections::BTreeMap::new();
-                eq.insert("done".to_string(), Value::Bool(true));
-                q.params
-                    .insert(crate::datalayer::memory::params::EQ, Value::Map(eq));
+                q.add_filter(Filter::eq("done", true));
                 Ok(q)
             }),
             // generic_lambda: uppercase a param, no storage.
@@ -2848,66 +2797,36 @@ async fn aggregate_pushdown_is_authorized_like_a_destination_read() {
     );
 }
 
-// ── the param bag is the layer's to interpret ────────────────────────────
+// ── params are preparation inputs, filters select rows ───────────────────
 
-/// A layer that stores fine but interprets **no** params — it returns every
-/// row of a resource regardless of the bag. This is legal now: the core does
-/// not evaluate queries or negotiate capabilities, so a bag param a layer
-/// ignores simply has no effect. Keeping degradation explicit is the layer's
-/// own responsibility, not the core's.
-struct IgnoreParamsLayer(InMemoryDataLayer);
-#[async_trait::async_trait]
-impl crate::datalayer::DataLayer for IgnoreParamsLayer {
-    async fn create(&self, r: &str, pk: &str, rec: Record) -> Result<Record> {
-        self.0.create(r, pk, rec).await
+#[tokio::test]
+async fn params_alone_do_not_filter() {
+    let d = domain();
+    let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
+    for (id, name) in [("a1", "Ada"), ("a2", "Bo")] {
+        d.create::<Author>(
+            &mut ctx,
+            "create",
+            Record::from_iter([("id", id), ("name", name)]),
+        )
+        .await
+        .unwrap();
     }
-    async fn read(&self, q: &Query) -> Result<Vec<Record>> {
-        // Deliberately ignore the param bag: return every stored row. It still
-        // honours the reserved key-set (via the inner layer) only because it
-        // forwards; here we bypass that to prove params are the layer's call.
-        self.0.read(&Query::new(&q.resource)).await
-    }
-    async fn get(&self, r: &str, pk: &str, id: &Value) -> Result<Option<Record>> {
-        self.0.get(r, pk, id).await
-    }
-    async fn update(&self, r: &str, pk: &str, id: &Value, c: &Record) -> Result<Record> {
-        self.0.update(r, pk, id, c).await
-    }
-    async fn destroy(&self, r: &str, pk: &str, id: &Value) -> Result<()> {
-        self.0.destroy(r, pk, id).await
-    }
+    // A param is input for the action's preparations; with none, it is inert.
+    let q = Query::new("author").param("name", "Ada");
+    assert_eq!(d.read_as::<Author>(&ctx, "read", q).await.unwrap().len(), 2);
+
+    let q = Query::new("author").filter(Filter::eq("name", "Ada"));
+    assert_eq!(d.read_as::<Author>(&ctx, "read", q).await.unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn core_passes_the_bag_through_without_evaluating_it() {
+async fn a_filter_on_an_undeclared_attribute_is_refused() {
     let d = domain();
-    let layer = Arc::new(IgnoreParamsLayer(InMemoryDataLayer::new()));
-    let mut ctx = Context::new(layer.clone());
-    d.create::<Author>(
-        &mut ctx,
-        "create",
-        Record::from_iter([("id", "a1"), ("name", "Ada")]),
-    )
-    .await
-    .unwrap();
-    d.create::<Author>(
-        &mut ctx,
-        "create",
-        Record::from_iter([("id", "a2"), ("name", "Bo")]),
-    )
-    .await
-    .unwrap();
-
-    // The caller asks to filter by name via the in-memory `eq` convention,
-    // but THIS layer ignores params — so the core does not second-guess it and
-    // both rows come back. The core neither errors nor evaluates the bag.
-    let q = Query::new("author").param(mparams::EQ, eq_param(&[("name", Value::from("Ada"))]));
-    let rows = d.read_as::<Author>(&ctx, "read", q).await.unwrap();
-    assert_eq!(
-        rows.len(),
-        2,
-        "the layer owns interpretation; core does not filter"
-    );
+    let ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
+    let q = Query::new("author").filter(Filter::eq("name; DROP TABLE author", "x"));
+    let err = d.read_as::<Author>(&ctx, "read", q).await;
+    assert!(matches!(err, Err(Error::Invalid { .. })), "{err:?}");
 }
 
 // ── registration-time validation ─────────────────────────────────────────
@@ -5724,4 +5643,128 @@ async fn a_policy_sees_the_operation_and_the_original_row() {
     d.handle_action::<Gated>(&mut alice, "destroy", ActionInput::destroy(id))
         .await
         .unwrap();
+}
+
+// ── relationship filters are tenant-scoped on both sides ─────────────────
+
+struct Team;
+impl Resource for Team {
+    const NAME: &'static str = "team";
+    type Data = Record;
+    fn attributes() -> Vec<Attribute> {
+        vec![
+            Attribute::scalar::<String>("id"),
+            Attribute::scalar::<String>("org_id"),
+        ]
+    }
+    fn actions() -> Vec<ActionDef> {
+        vec![ActionDef::create("create"), ActionDef::read("read")]
+    }
+    fn relationships() -> Vec<Relationship> {
+        vec![Relationship {
+            name: "members".into(),
+            destination: "team_member".into(),
+            cardinality: Cardinality::HasMany,
+            source_attribute: "id".into(),
+            destination_attribute: "team_id".into(),
+            through: None,
+        }]
+    }
+    fn tenant() -> Option<TenantStrategy> {
+        Some(TenantStrategy::Attribute("org_id".into()))
+    }
+}
+
+struct TeamMember;
+impl Resource for TeamMember {
+    const NAME: &'static str = "team_member";
+    type Data = Record;
+    fn attributes() -> Vec<Attribute> {
+        vec![
+            Attribute::scalar::<String>("id"),
+            Attribute::scalar::<String>("org_id"),
+            Attribute::scalar::<String>("team_id"),
+            Attribute::scalar::<String>("role"),
+        ]
+    }
+    fn actions() -> Vec<ActionDef> {
+        vec![ActionDef::create("create"), ActionDef::read("read")]
+    }
+    fn tenant() -> Option<TenantStrategy> {
+        Some(TenantStrategy::Attribute("org_id".into()))
+    }
+}
+
+/// Regression: the related read behind `Filter::Related` used to run with no
+/// tenant predicate, so another tenant's rows could decide which of this
+/// tenant's rows matched.
+#[tokio::test]
+async fn a_relationship_filter_does_not_see_other_tenants() {
+    let d = Domain::builder()
+        .register::<Team>()
+        .register::<TeamMember>()
+        .permissive()
+        .build();
+    let layer = Arc::new(InMemoryDataLayer::new());
+    let mut acme = Context::new(layer.clone()).with_tenant("acme");
+    let mut globex = Context::new(layer.clone()).with_tenant("globex");
+
+    d.create::<Team>(&mut acme, "create", Record::from_iter([("id", "t1")]))
+        .await
+        .unwrap();
+    // A globex member pointing at acme's team id.
+    d.create::<TeamMember>(
+        &mut globex,
+        "create",
+        Record::from_iter([("id", "m1"), ("team_id", "t1"), ("role", "spy")]),
+    )
+    .await
+    .unwrap();
+
+    let q = Query::new("team").filter(Filter::related("members", Filter::eq("role", "spy")));
+    let rows = d.read_as::<Team>(&acme, "read", q).await.unwrap();
+    assert!(
+        rows.is_empty(),
+        "globex's member leaked into acme's read: {rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn related_filters_compose_with_other_predicates() {
+    let d = domain();
+    let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
+    for (id, name) in [("a1", "Ada"), ("a2", "Bo"), ("a3", "Cy")] {
+        d.create::<Author>(
+            &mut ctx,
+            "create",
+            Record::from_iter([("id", id), ("name", name)]),
+        )
+        .await
+        .unwrap();
+    }
+    for (id, author, title) in [
+        ("p1", "a1", "rust"),
+        ("p2", "a2", "rust"),
+        ("p3", "a3", "go"),
+    ] {
+        d.create::<Post>(
+            &mut ctx,
+            "create",
+            Record::from_iter([("id", id), ("author_id", author), ("title", title)]),
+        )
+        .await
+        .unwrap();
+    }
+    // Wrote about rust, and is not Bo — or wrote about go.
+    let rust = Filter::related("posts", Filter::eq("title", "rust"));
+    let go = Filter::related("posts", Filter::eq("title", "go"));
+    let q = Query::new("author")
+        .filter(rust.and(Filter::ne("name", "Bo")).or(go))
+        .sort_asc("id");
+    let rows = d.read_as::<Author>(&ctx, "read", q).await.unwrap();
+    let ids: Vec<_> = rows
+        .iter()
+        .filter_map(|r| r.get("id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(ids, ["a1", "a3"]);
 }

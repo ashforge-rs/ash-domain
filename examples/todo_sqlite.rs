@@ -14,10 +14,10 @@
 //!    derived struct), `#[derive(ValueEnum)]` still gives it a typed, closed set
 //!    of states that convert to/from a [`Value`] at the layer boundary.
 //! 2. A `SqliteDataLayer` that implements the [`DataLayer`] seam over `sqlx`.
-//!    The core defines no query language, so this layer defines its own tiny
-//!    interpretation of the param bag: it honours an `eq` map (used here to get
-//!    a todo by owner) and the reserved key-set load. That is the whole contract
-//!    — CRUD plus "interpret the bag however you can".
+//!    Its `read` translates the query's [`Filter`] into a `WHERE` clause and
+//!    honours the sort, offset and row bound — the whole read contract. Values
+//!    are always bound as parameters and column names come from a fixed list,
+//!    so caller input never reaches the SQL text.
 //!
 //! Built with the `sandbox` feature, a third piece runs after the app: the same
 //! domain driven under the **sandbox**, with the real SQLite layer wrapped in a
@@ -33,9 +33,9 @@ use std::sync::Arc;
 
 use ash_domain::attribute::Attribute;
 use ash_domain::datalayer::DataLayer;
-use ash_domain::query::Query;
+use ash_domain::query::{Query, SortDirection};
 use ash_domain::value::{FromValue, Record, Value, value_key};
-use ash_domain::{ActionDef, Context, Domain, Error, Resource, Result, ValueEnum};
+use ash_domain::{ActionDef, Context, Domain, Error, Filter, Resource, Result, ValueEnum};
 use async_trait::async_trait;
 use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::{Row, SqlitePool};
@@ -74,18 +74,15 @@ impl Resource for Todo {
 
     fn actions() -> Vec<ActionDef> {
         // A write to make one, a read to get them. No custom logic — the
-        // defaults (stamp an id on create, hand the param bag to the layer on
-        // read) are all this app needs.
+        // defaults (stamp an id on create, hand the query to the layer on read)
+        // are all this app needs.
         vec![ActionDef::create("create"), ActionDef::read("read")]
     }
 }
 
 // ── the seam: a DataLayer over SQLite ────────────────────────────────────────
 
-/// A [`DataLayer`] that stores todos in a single SQLite table. This layer's
-/// private interpretation of the param bag is deliberately tiny: it honours the
-/// core reserved key-set (so relationship loads would work) and an `eq` map of
-/// `column -> value` (so "get this owner's todos" is one `WHERE`).
+/// A [`DataLayer`] that stores todos in a single SQLite table.
 struct SqliteDataLayer {
     pool: SqlitePool,
 }
@@ -146,6 +143,69 @@ fn required_str(rec: &Record, field: &str) -> Result<String> {
         .ok_or_else(|| Error::invalid(format!("todo record is missing string field `{field}`")))
 }
 
+/// The table's columns. Every column name that reaches the SQL text comes from
+/// here: the domain only passes declared attributes, but a layer should still
+/// never splice a name into SQL that it has not checked itself.
+const COLUMNS: [&str; 4] = ["id", "owner", "message", "status"];
+
+fn column(name: &str) -> Result<&'static str> {
+    COLUMNS
+        .iter()
+        .copied()
+        .find(|c| *c == name)
+        .ok_or_else(|| Error::Unsupported(format!("todo has no column `{name}`")))
+}
+
+/// A bind placeholder for `value`, pushing it onto `binds`. `NULL` is written
+/// as a literal so SQL's own null rules apply (a comparison to `NULL` is
+/// unknown), which is also what [`Filter`] specifies.
+fn placeholder(value: &Value, binds: &mut Vec<String>) -> &'static str {
+    if value.is_null() {
+        "NULL"
+    } else {
+        binds.push(value_key(value));
+        "?"
+    }
+}
+
+/// Translate a [`Filter`] into a SQL condition. Values only ever enter through
+/// `binds`; the SQL text holds operators, placeholders and checked column names.
+fn to_sql(filter: &Filter, binds: &mut Vec<String>) -> Result<String> {
+    let joined = |filters: &[Filter], sep: &str, binds: &mut Vec<String>| -> Result<String> {
+        let parts = filters
+            .iter()
+            .map(|f| to_sql(f, binds).map(|sql| format!("({sql})")))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(parts.join(sep))
+    };
+    Ok(match filter {
+        Filter::Compare {
+            attribute,
+            op,
+            value,
+        } => {
+            let col = column(attribute)?;
+            format!("{col} {} {}", op.as_sql(), placeholder(value, binds))
+        }
+        Filter::In { values, .. } if values.is_empty() => "0".into(),
+        Filter::In { attribute, values } => {
+            let col = column(attribute)?;
+            let marks: Vec<_> = values.iter().map(|v| placeholder(v, binds)).collect();
+            format!("{col} IN ({})", marks.join(", "))
+        }
+        Filter::IsNull { attribute } => format!("{} IS NULL", column(attribute)?),
+        Filter::And(fs) if fs.is_empty() => "1".into(),
+        Filter::And(fs) => joined(fs, " AND ", binds)?,
+        Filter::Or(fs) if fs.is_empty() => "0".into(),
+        Filter::Or(fs) => joined(fs, " OR ", binds)?,
+        Filter::Not(f) => format!("NOT ({})", to_sql(f, binds)?),
+        // The domain resolves relationship filters before a layer runs.
+        Filter::Related { .. } => {
+            return Err(Error::Unsupported("unresolved relationship filter".into()));
+        }
+    })
+}
+
 fn to_data_layer(e: sqlx::Error) -> Error {
     Error::data_layer(e.to_string())
 }
@@ -175,28 +235,43 @@ impl DataLayer for SqliteDataLayer {
     }
 
     async fn read(&self, query: &Query) -> Result<Vec<Record>> {
-        // This layer understands two things: the reserved key-set (`id IN (…)`)
-        // and an `eq` map. Anything else in the bag has no effect here.
         let mut sql = String::from("SELECT id, owner, message, status FROM todo");
         let mut binds: Vec<String> = Vec::new();
-        let mut clauses: Vec<String> = Vec::new();
 
-        if let Some((attr, keys)) = query.as_key_set() {
-            let placeholders = vec!["?"; keys.len()].join(", ");
-            clauses.push(format!("{attr} IN ({placeholders})"));
-            for k in keys {
-                binds.push(value_key(k));
-            }
-        }
-        if let Some(eq) = query.params.get("eq").and_then(Value::as_map) {
-            for (col, want) in eq.iter() {
-                clauses.push(format!("{col} = ?"));
-                binds.push(value_key(want));
-            }
-        }
-        if !clauses.is_empty() {
+        if let Some(filter) = &query.filter {
             sql.push_str(" WHERE ");
-            sql.push_str(&clauses.join(" AND "));
+            sql.push_str(&to_sql(filter, &mut binds)?);
+        }
+        if query.after.is_some() {
+            // Keyset paging is not implemented here; say so rather than return
+            // the wrong page.
+            return Err(Error::Unsupported(
+                "todo: cursor paging; use offset paging".into(),
+            ));
+        }
+        if !query.sort.is_empty() {
+            let keys = query
+                .sort
+                .iter()
+                .map(|key| {
+                    let dir = match key.direction {
+                        SortDirection::Ascending => "ASC",
+                        SortDirection::Descending => "DESC",
+                    };
+                    Ok(format!("{} {dir}", column(&key.attribute)?))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            sql.push_str(" ORDER BY ");
+            sql.push_str(&keys.join(", "));
+        }
+        // Integers, so formatting them into the SQL is safe. SQLite needs a
+        // LIMIT before an OFFSET; -1 means "no limit".
+        match (query.limit, query.offset) {
+            (Some(limit), offset) => {
+                sql.push_str(&format!(" LIMIT {limit} OFFSET {}", offset.unwrap_or(0)));
+            }
+            (None, Some(offset)) => sql.push_str(&format!(" LIMIT -1 OFFSET {offset}")),
+            (None, None) => {}
         }
 
         let mut q = sqlx::query(&sql);
@@ -344,9 +419,9 @@ async fn main() -> Result<()> {
     println!("made todo  {id:?} -> {:?}", created.get("message"));
 
     // ── get a todo (by id) ───────────────────────────────────────────────────
-    // `get` issues the reserved key-set query, which this layer honours (the
-    // `id IN (…)` branch in `read`) — no hand-built param map. The `status`
-    // column comes back as a typed `Status`, exhaustively matchable.
+    // `get` is a read filtered by `id IN (…)`, which the layer turns into SQL.
+    // The `status` column comes back as a typed `Status`, exhaustively
+    // matchable.
     match todos.get::<Todo>(id.clone()).await? {
         Some(todo) => {
             let status = todo
@@ -367,6 +442,12 @@ async fn main() -> Result<()> {
         }
         None => println!("no todo with id {id:?}"),
     }
+
+    // ── list a user's todos ──────────────────────────────────────────────────
+    let alices = todos
+        .read::<Todo>(Query::new("todo").filter(Filter::eq("owner", "alice")))
+        .await?;
+    println!("alice has {} todo(s)", alices.len());
 
     #[cfg(feature = "sandbox")]
     sandbox_demo().await?;

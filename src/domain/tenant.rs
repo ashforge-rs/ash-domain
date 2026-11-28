@@ -14,7 +14,6 @@ use crate::resource::TenantStrategy;
 use crate::value::{Record, Value};
 
 use super::Domain;
-use super::read::fold_eq_param;
 
 impl Domain {
     // ── multitenancy helpers ──────────────────────────────────────────────
@@ -84,13 +83,11 @@ impl Domain {
     ) {
         let Some(tenant) = tenant else { return };
         query.tenant = Some(tenant.clone());
-        // Under the `Attribute` strategy the discriminator must actually filter
-        // rows. There is no core filter language, so the domain folds it into the
-        // reference layer's `eq` convention (an attribute→value map). A layer that
-        // partitions by tenant instead reads `query.tenant` directly and can
-        // ignore this; a layer that honours `eq` gets tenant isolation for free.
+        // Under the `Attribute` strategy the discriminator is an ordinary filter
+        // predicate, which every layer must apply. A layer that partitions by
+        // tenant instead reads `query.tenant`.
         if let Some(attr) = strategy.and_then(TenantStrategy::attribute) {
-            fold_eq_param(&mut query.params, attr, tenant.clone());
+            query.add_filter(crate::Filter::eq(attr, tenant.clone()));
         }
     }
 

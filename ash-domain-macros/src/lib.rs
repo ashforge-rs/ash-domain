@@ -240,7 +240,7 @@ fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::To
             /// This is a **read** by primary key: it runs the `read` action, so it
             /// is authorized, tenant-scoped, and redacted exactly like any other
             /// read — never a raw storage `get` that would bypass the gate. It
-            /// issues the reserved key-set query (`primary_key ∈ [id]`), which
+            /// issues an `in` filter on the primary key (`primary_key ∈ [id]`), which
             /// every data layer must honour, and returns the first matching row.
             pub async fn get(
                 __domain: &::ash_domain::Domain,

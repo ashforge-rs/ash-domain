@@ -40,8 +40,9 @@ use std::pin::Pin;
 use crate::context::{Context, Store};
 use crate::domain::Domain;
 use crate::error::{Error, Result};
+use crate::filter::Filter;
 use crate::policy::{AuthorizedOne, AuthorizedRead, Explanation};
-use crate::query::{Query, in_param};
+use crate::query::Query;
 use crate::resource::{Loaded, Resource};
 use crate::value::{FromRecord, IntoRecord, Record, Value};
 
@@ -67,6 +68,7 @@ pub struct ReadRequest<'a, R: Resource, B: Store, L = NoLoad, P = NoReport> {
     domain: &'a Domain,
     ctx: &'a Context<B>,
     action: Option<String>,
+    filter: Option<Filter>,
     params: Record,
     load: Vec<String>,
     limit: Option<u32>,
@@ -103,7 +105,7 @@ impl Domain {
     /// [`into_future`](IntoFuture::into_future)).
     ///
     /// ```
-    /// # use ash_domain::{Domain, Context, Resource, Attribute, ActionDef, Record};
+    /// # use ash_domain::{Domain, Context, Resource, Attribute, ActionDef, Record, Filter};
     /// # use ash_domain::datalayer::memory::InMemoryDataLayer;
     /// # use std::sync::Arc;
     /// # struct Todo;
@@ -121,8 +123,12 @@ impl Domain {
     /// let domain = Domain::builder().register::<Todo>().permissive().build();
     /// let ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
     ///
-    /// // Plain rows; params are the layer's convention, as on any read:
-    /// let todos: Vec<Record> = domain.read::<Todo>(&ctx).filter("limit", 50).await?;
+    /// // Matching rows, at most 50:
+    /// let todos: Vec<Record> = domain
+    ///     .read::<Todo>(&ctx)
+    ///     .filter(Filter::eq("message", "buy milk"))
+    ///     .limit(50)
+    ///     .await?;
     ///
     /// // One row by primary key:
     /// let one: Option<Record> = domain.read::<Todo>(&ctx).get("some-id").await?;
@@ -142,6 +148,7 @@ impl Domain {
             domain: self,
             ctx,
             action: None,
+            filter: None,
             params: Record::new(),
             load: Vec::new(),
             aggregates: Vec::new(),
@@ -165,23 +172,54 @@ impl<'a, R: Resource, B: Store, L, P> ReadRequest<'a, R, B, L, P> {
         self
     }
 
-    /// Set a param in the layer-interpreted bag — same contract as
-    /// [`Query::param`]: what `key` means is the data layer's convention; the
-    /// core attaches no semantics (a bound like `"limit"` is a layer convention
-    /// too, not a core concept).
-    pub fn filter(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
+    /// Narrow the read to rows matching `filter`, combined with **and** with
+    /// any filter already set.
+    ///
+    /// ```
+    /// # use ash_domain::{Domain, Context, Resource, Attribute, ActionDef, Record, Filter};
+    /// # use ash_domain::datalayer::memory::InMemoryDataLayer;
+    /// # use std::sync::Arc;
+    /// # struct Todo;
+    /// # impl Resource for Todo {
+    /// #     const NAME: &'static str = "todo";
+    /// #     type Data = Record;
+    /// #     fn attributes() -> Vec<Attribute> {
+    /// #         vec![Attribute::scalar::<String>("id"), Attribute::scalar::<bool>("done")]
+    /// #     }
+    /// #     fn actions() -> Vec<ActionDef> { vec![ActionDef::read("read")] }
+    /// # }
+    /// # async fn run() -> ash_domain::Result<()> {
+    /// # let domain = Domain::builder().register::<Todo>().permissive().build();
+    /// # let ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
+    /// let open: Vec<Record> = domain
+    ///     .read::<Todo>(&ctx)
+    ///     .filter(Filter::eq("done", false))
+    ///     .await?;
+    /// # let _ = open;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn filter(mut self, filter: Filter) -> Self {
+        self.filter = Some(match self.filter.take() {
+            Some(existing) => existing.and(filter),
+            None => filter,
+        });
+        self
+    }
+
+    /// Set an input for the read action's own
+    /// [`Preparation`](crate::action::Preparation)s — see [`Query::params`].
+    /// It does not filter anything by itself; use [`filter`](ReadRequest::filter)
+    /// for that.
+    pub fn param(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.params.insert(key, value);
         self
     }
 
-    /// Merge a whole **typed param bag** into the layer-interpreted params —
-    /// the compile-checked sibling of [`filter`](ReadRequest::filter). `params`
-    /// is anything [`IntoRecord`] (typically a `#[derive(IntoRecord)]` struct
-    /// you define), so your layer's param convention gets field names and types
-    /// the compiler checks instead of strings. The core still attaches no
-    /// semantics to any key — a `limit` field means whatever your data layer
-    /// says it means, exactly as with [`filter`](ReadRequest::filter). A key
-    /// set both ways keeps the later value.
+    /// Merge a typed struct of preparation inputs (anything [`IntoRecord`],
+    /// typically a `#[derive(IntoRecord)]` struct) into the params — the
+    /// compile-checked sibling of [`param`](ReadRequest::param). A key set both
+    /// ways keeps the later value.
     ///
     /// [`IntoRecord`] is fallible (an out-of-`i64`-range integer field has no
     /// lossless neutral form); a conversion failure is kept — first one wins —
@@ -204,19 +242,19 @@ impl<'a, R: Resource, B: Store, L, P> ReadRequest<'a, R, B, L, P> {
     /// #     }
     /// # }
     /// #[derive(IntoRecord)]
-    /// struct OpenTodos {
-    ///     done: bool,
-    ///     limit: i64,
+    /// struct Search {
+    ///     term: String,
     /// }
     ///
     /// # async fn run() -> ash_domain::Result<()> {
     /// # let domain = Domain::builder().register::<Todo>().permissive().build();
     /// # let ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
-    /// let open: Vec<Record> = domain
+    /// // The read action's preparations decide what `term` does.
+    /// let found: Vec<Record> = domain
     ///     .read::<Todo>(&ctx)
-    ///     .params(OpenTodos { done: false, limit: 10 })
+    ///     .params(Search { term: "milk".into() })
     ///     .await?;
-    /// # let _ = open;
+    /// # let _ = found;
     /// # Ok(())
     /// # }
     /// ```
@@ -362,6 +400,7 @@ impl<'a, R: Resource, B: Store, L, P> ReadRequest<'a, R, B, L, P> {
             domain: self.domain,
             ctx: self.ctx,
             action: self.action,
+            filter: self.filter,
             params: self.params,
             load: self.load,
             limit: self.limit,
@@ -387,6 +426,7 @@ impl<'a, R: Resource, B: Store, L, P> ReadRequest<'a, R, B, L, P> {
             .action
             .unwrap_or_else(|| self.domain.default_read_action(R::NAME));
         let mut query = Query::new(R::NAME);
+        query.filter = self.filter;
         query.params = self.params;
         query.load = self.load;
         query.limit = self.limit;
@@ -403,13 +443,10 @@ impl<'a, R: Resource, B: Store, L, P> ReadRequest<'a, R, B, L, P> {
 
 impl<'a, R: Resource, B: Store> ReadRequest<'a, R, B, NoLoad, NoReport> {
     /// Fetch one row by primary key, or `None` — a read like any other
-    /// (authorized, redacted), issued as the reserved key-set query on the
+    /// (authorized, redacted), issued as an `in` filter on the
     /// primary key. Any params already set on the request still apply.
     pub async fn get(mut self, id: impl Into<Value>) -> Result<Option<R::Data>> {
-        self.params.insert(
-            crate::query::reserved::IN,
-            in_param(R::primary_key(), vec![id.into()]),
-        );
+        self = self.filter(Filter::is_in(R::primary_key(), [id.into()]));
         let (domain, ctx, action, query) = self.parts()?;
         let (records, _, _) = domain.read_records::<R>(ctx, &action, query).await?;
         records.first().map(R::Data::from_record).transpose()
@@ -563,10 +600,7 @@ impl<'a, R: Resource, B: Store> ReadRequest<'a, R, B, WithLoad, NoReport> {
     /// Fetch one row by primary key with its requested loads resolved, or
     /// `None` — the loaded form of [`get`](ReadRequest::get).
     pub async fn get(mut self, id: impl Into<Value>) -> Result<Option<Loaded<R::Data>>> {
-        self.params.insert(
-            crate::query::reserved::IN,
-            in_param(R::primary_key(), vec![id.into()]),
-        );
+        self = self.filter(Filter::is_in(R::primary_key(), [id.into()]));
         let (domain, ctx, action, query) = self.parts()?;
         let (rows, _) = domain
             .read_loaded_with_report::<R>(ctx, &action, query)
@@ -580,10 +614,7 @@ impl<'a, R: Resource, B: Store> ReadRequest<'a, R, B, NoLoad, WithReport> {
     /// report-carrying form of [`get`](ReadRequest::get), completing the
     /// output matrix (see the [module docs](self)).
     pub async fn get(mut self, id: impl Into<Value>) -> Result<AuthorizedOne<R::Data>> {
-        self.params.insert(
-            crate::query::reserved::IN,
-            in_param(R::primary_key(), vec![id.into()]),
-        );
+        self = self.filter(Filter::is_in(R::primary_key(), [id.into()]));
         let (domain, ctx, action, query) = self.parts()?;
         let (records, _, report) = domain.read_records::<R>(ctx, &action, query).await?;
         let row = records.first().map(R::Data::from_record).transpose()?;
@@ -596,10 +627,7 @@ impl<'a, R: Resource, B: Store> ReadRequest<'a, R, B, WithLoad, WithReport> {
     /// together with the redaction report — the loaded, report-carrying form
     /// of [`get`](ReadRequest::get).
     pub async fn get(mut self, id: impl Into<Value>) -> Result<AuthorizedOne<Loaded<R::Data>>> {
-        self.params.insert(
-            crate::query::reserved::IN,
-            in_param(R::primary_key(), vec![id.into()]),
-        );
+        self = self.filter(Filter::is_in(R::primary_key(), [id.into()]));
         let (domain, ctx, action, query) = self.parts()?;
         let (rows, report) = domain
             .read_loaded_with_report::<R>(ctx, &action, query)
@@ -972,9 +1000,7 @@ mod tests {
         let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
         seed(&d, &mut ctx, 3).await;
 
-        // `"limit"` is the in-memory layer's own convention, not a core concept
-        // — the builder hands the bag through untouched, like any read.
-        let rows: Vec<Record> = d.read::<Post>(&ctx).filter("limit", 2).await.unwrap();
+        let rows: Vec<Record> = d.read::<Post>(&ctx).limit(2).await.unwrap();
         assert_eq!(rows.len(), 2);
     }
 
@@ -1086,7 +1112,7 @@ mod tests {
             .handle_action::<Post>(
                 &mut ctx,
                 "read",
-                ActionInput::read(Filter::new().param("limit", 1)),
+                ActionInput::read(Filter::eq("title", "post-1")),
             )
             .await
             .unwrap();

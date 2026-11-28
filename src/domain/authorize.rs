@@ -255,7 +255,7 @@ impl Domain {
     /// allow it (a denial fails the whole load), then attribute policies redact
     /// forbidden fields in place.
     ///
-    /// `query` is the key-set read the loader ran (its `reserved::IN` param over
+    /// `query` is the key-set read the loader ran (an `in` filter over
     /// the join key), passed to read policies so a row-scoping policy sees the
     /// same shape it would for a direct read. The per-row redaction report is
     /// dropped here — the [`Loaded`](crate::resource::Loaded) tree carries no

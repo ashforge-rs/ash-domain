@@ -159,6 +159,7 @@ pub mod domain;
 pub mod error;
 pub mod event;
 pub mod extension;
+pub mod filter;
 pub mod lifecycle;
 pub mod metrics;
 pub mod policy;
@@ -212,6 +213,7 @@ pub use domain::{
 pub use error::{Error, Result};
 pub use event::{DomainEvent, Emitter, EventHandler};
 pub use extension::Extension;
+pub use filter::{CompareOp, Filter};
 pub use id::{DefaultIdGenerator, IdGenerator};
 pub use lifecycle::Closable;
 pub use metrics::{MetricSample, Metrics, Outcome};
@@ -221,7 +223,7 @@ pub use policy::{
     ScopedPolicy, Target, policy_lambda,
 };
 pub use publish::{Job, JobQueue, Notification, Publisher};
-pub use query::{Cursor, Filter, Query, SortDirection, SortKey};
+pub use query::{Cursor, Query, SortDirection, SortKey};
 pub use query_type::TypedQuery;
 pub use read::{OffsetPage, Page, ReadRequest};
 pub use resource::{

@@ -7,26 +7,27 @@
 //! `impl DataLayer for`.
 //!
 //! Records are addressed by their primary-key value; the domain passes the
-//! primary-key attribute name so a layer need not guess it. A read is issued as
-//! a [`Query`] — an opaque **param bag** the layer interprets however it can (a
-//! SQL `WHERE`, an index scan, a custom wire frame). The core defines no query
-//! language and does no query evaluation of its own, so a layer that cannot
-//! execute part of a bag is responsible for keeping any degradation explicit.
-//! The one part of the bag the core defines is a small set of reserved params
-//! (see [`reserved`](crate::query::reserved)); a layer **must** honour
-//! [`reserved::IN`](crate::query::reserved::IN) for relationship loading to work.
+//! primary-key attribute name so a layer need not guess it.
 //!
-//! Several contract points ride outside the bag and are **not** optional:
-//! [`reserved::IN`](crate::query::reserved::IN) above,
-//! [`Query::limit`](crate::Query::limit) — the row bound — and the paging pair
-//! [`Query::sort`](crate::Query::sort) with either
-//! [`Query::after`](crate::Query::after) (keyset) or
-//! [`Query::offset`](crate::Query::offset) (offset paging). A layer must return at
-//! most that many rows; the domain checks the count on the way back and fails
-//! the read ([`Error::DataLayer`]) if the layer overran
-//! it, rather than truncating and hiding the breach. Run
-//! [`conformance`] against your layer to check
-//! both.
+//! A read is issued as a [`Query`], and every part of it except
+//! [`params`](crate::Query::params) is a contract the layer **must** honour:
+//!
+//! - [`Query::filter`](crate::Query::filter) — return only matching rows, with
+//!   the semantics documented on [`Filter`](crate::Filter). The domain puts the
+//!   tenant predicate here, so ignoring it leaks rows across tenants. Every
+//!   attribute it names is declared on the resource, so a layer may use them as
+//!   column names; a layer over a store with no query language can apply it
+//!   with [`Filter::matches`](crate::Filter::matches).
+//! - [`Query::limit`](crate::Query::limit) — return at most that many rows. The
+//!   domain checks the count and fails the read ([`Error::DataLayer`]) if the
+//!   layer overran it, rather than truncating and hiding the breach.
+//! - [`Query::sort`](crate::Query::sort) with [`Query::after`](crate::Query::after)
+//!   (keyset) or [`Query::offset`](crate::Query::offset) — order the rows and
+//!   start at the requested position.
+//!
+//! A layer that cannot execute some part of a query returns
+//! [`Error::Unsupported`] rather than degrading silently. Run [`conformance`]
+//! against your layer to check all of this.
 //!
 //! The trait is deliberately minimal — just CRUD. Anything beyond it
 //! (transactions, batching, savepoints, streaming) is **the consumer's to add**:
@@ -65,21 +66,14 @@ pub trait DataLayer: Send + Sync {
     /// name; the record is expected to carry a value for it.
     async fn create(&self, resource: &str, pk: &str, record: Record) -> Result<Record>;
 
-    /// Read the records of `query.resource` matching the [`Query`]'s param bag.
+    /// Read the records of `query.resource` matching the query.
     ///
-    /// The bag is this layer's to interpret; the core attaches no query semantics
-    /// to it. A layer **must** honour the reserved key-set param
-    /// ([`reserved::IN`](crate::query::reserved::IN), read back with
-    /// [`Query::as_key_set`]) so relationship loading works, **must** return at
-    /// most [`Query::limit`] rows when that bound is set (the domain verifies the
-    /// count and fails the read if it was overrun), **must** skip exactly
-    /// [`Query::offset`] rows of the requested order when that is set (or decline
-    /// with [`Error::Unsupported`] — the skip happens before the row bound
-    /// applies, so a page is `offset` then `limit`), and should read
-    /// [`Query::tenant`] if it partitions by tenant. Any param it cannot execute
-    /// it should surface explicitly (e.g. [`Error::Unsupported`]) rather than
-    /// degrade silently — the core no longer evaluates queries on the layer's
-    /// behalf.
+    /// Apply, in order: the [`filter`](Query::filter), the [`sort`](Query::sort)
+    /// and [`after`](Query::after) cursor, the [`offset`](Query::offset), then
+    /// the [`limit`](Query::limit). Read [`Query::tenant`] if this layer
+    /// partitions by tenant. Ignore [`Query::params`] — it is input for the
+    /// action's preparations, not for the layer. Return
+    /// [`Error::Unsupported`] for anything the layer cannot execute.
     async fn read(&self, query: &Query) -> Result<Vec<Record>>;
 
     /// Persist several records of `resource` in one call, returning them in the

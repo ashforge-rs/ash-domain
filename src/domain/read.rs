@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use crate::action::ActionKind;
 use crate::context::{Context, Store};
 use crate::error::{Error, Result};
+use crate::filter::Filter;
 use crate::policy::{AuthorizedRead, Decision, ReadReport};
 use crate::query::Query;
 use crate::resource::{Cardinality, Relationship, Resource};
@@ -318,6 +319,9 @@ impl Domain {
         // reject a malformed query no matter who asked, so they leak nothing a
         // denied caller could not already work out from the API surface.
         validate_sort(&query, &R::attributes(), R::NAME)?;
+        if let Some(filter) = &query.filter {
+            validate_filter(filter, &R::attributes(), &R::relationships(), R::NAME)?;
+        }
 
         // A read span of its own: `read_records` is reached both through
         // `handle_action` (nesting under its span) and directly via
@@ -361,24 +365,11 @@ impl Domain {
                 .await?;
         }
 
-        // Resolve an unresolved relationship filter (`reserved::RELATES`) into a
-        // plain key-set (`reserved::IN`) over this resource's join key, by reading
-        // the related keys through the layer. A layer that prefers a native JOIN
-        // could read the `RELATES` param itself, but resolving here keeps it
-        // working everywhere.
-        if let Some((relationship, predicate)) = query.relates_filter() {
-            let relationship = relationship.to_string();
-            let relationships = R::relationships();
-            let (attr, keys) = self
-                .resolve_relation_filter(ctx, R::NAME, &relationships, &relationship, predicate)
-                .await?;
-            query.params.0.remove(crate::query::reserved::RELATES);
-            // Reuse the canonical key-set encoding, then lift its `IN` param.
-            // Empty `keys` is significant: it makes the read return nothing.
-            let encoded = Query::key_set(R::NAME, attr, keys);
-            if let Some(v) = encoded.params.get(crate::query::reserved::IN).cloned() {
-                query.params.insert(crate::query::reserved::IN, v);
-            }
+        // Resolve every `Filter::Related` into a plain `In` over this resource's
+        // join key, by reading the related keys through the layer — so a layer
+        // never has to understand relationships.
+        if let Some(filter) = query.filter.take() {
+            query.filter = Some(self.resolve_related(ctx, R::NAME, filter).await?);
         }
 
         let mut records = self.execute_query(ctx, &query).await?;
@@ -405,15 +396,26 @@ impl Domain {
 
     /// Run `query` against the context's data layer.
     ///
-    /// The layer owns the interpretation of the [`Query`] param bag entirely; the
-    /// core neither evaluates queries nor negotiates capabilities. A layer that
-    /// cannot execute part of the bag surfaces that itself (see
-    /// [`DataLayer::read`](crate::datalayer::DataLayer::read)).
+    /// The one place every read reaches the layer, so it is where the filter's
+    /// shape is enforced: every attribute it names is declared on the resource
+    /// (a layer may safely use them as column names) and no `Related` node is
+    /// left for the layer to interpret.
     pub(super) async fn execute_query(
         &self,
         ctx: &Context<impl Store>,
         query: &Query,
     ) -> Result<Vec<Record>> {
+        if let Some(filter) = &query.filter {
+            if filter.has_related() {
+                return Err(Error::invalid(format!(
+                    "a relationship filter on `{}` reached the data layer unresolved",
+                    query.resource
+                )));
+            }
+            if let Some(resource) = self.resource(&query.resource) {
+                validate_filter(filter, &resource.attributes(), &[], &query.resource)?;
+            }
+        }
         // A caller-set bound is deliberate: pass it down untouched and hold the
         // layer to it. An unbounded read gets the domain's ceiling instead — see
         // `read_within_ceiling`.
@@ -462,75 +464,104 @@ impl Domain {
         Ok(rows)
     }
 
-    /// Resolve an unresolved relationship filter (`reserved::RELATES`) into the
-    /// source resource's key-set: read the destination resource under the inner
-    /// `predicate` bag, collect the matching destination-attribute keys, and map
-    /// them back to the source join attribute. Returns `(source_attribute, keys)`
-    /// — an **empty** `keys` is significant (no destination row matched), so the
-    /// caller still writes the resulting `IN` param and the read returns nothing.
-    ///
-    /// The predicate bag may itself carry a nested `reserved::RELATES` (a
-    /// multi-hop filter such as `posts` filtered by `author.name`); it is resolved
-    /// against the destination resource's relationships first, so the bounded
-    /// recursion follows the relationship graph, not caller-shaped data.
-    pub(super) fn resolve_relation_filter<'a>(
+    /// Rewrite every [`Filter::Related`] in `filter` (a filter over `resource`)
+    /// into an [`In`](Filter::In) over the source join attribute. Boxed because
+    /// it recurses through multi-hop relationship filters.
+    pub(super) fn resolve_related<'a>(
         &'a self,
         ctx: &'a Context<impl Store>,
         resource: &'a str,
-        relationships: &'a [Relationship],
-        relationship: &'a str,
-        predicate: Record,
-    ) -> RelationKeySetFut<'a> {
+        filter: Filter,
+    ) -> ResolveFilterFut<'a> {
         Box::pin(async move {
-            let rel = relationships
-                .iter()
-                .find(|r| r.name == relationship)
-                .ok_or_else(|| {
-                    Error::invalid(format!(
-                        "unknown relationship `{relationship}` in filter on `{resource}`"
-                    ))
-                })?;
-
-            // Build the destination read from the predicate bag, resolving a
-            // nested relationship filter into a key-set first if present.
-            let mut dest_query = Query {
-                params: predicate,
-                ..Query::new(&rel.destination)
-            };
-            if let Some((inner_rel, inner_pred)) = dest_query.relates_filter() {
-                let inner_rel = inner_rel.to_string();
-                let dest_relationships = self
-                    .resource(&rel.destination)
-                    .map(|r| r.relationships())
-                    .unwrap_or_default();
-                let (attr, keys) = self
-                    .resolve_relation_filter(
-                        ctx,
-                        &rel.destination,
-                        &dest_relationships,
-                        &inner_rel,
-                        inner_pred,
-                    )
-                    .await?;
-                dest_query.params.0.remove(crate::query::reserved::RELATES);
-                let encoded = Query::key_set(&rel.destination, attr, keys);
-                if let Some(v) = encoded.params.get(crate::query::reserved::IN).cloned() {
-                    dest_query.params.insert(crate::query::reserved::IN, v);
+            Ok(match filter {
+                Filter::Related {
+                    relationship,
+                    filter,
+                } => {
+                    let (attribute, values) = self
+                        .resolve_relation_filter(ctx, resource, &relationship, *filter)
+                        .await?;
+                    Filter::In { attribute, values }
                 }
-            }
-
-            let dest_rows = self.execute_query(ctx, &dest_query).await?;
-            let mut keys = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            for row in &dest_rows {
-                if let Some(v) = row.get(&rel.destination_attribute)
-                    && seen.insert(crate::value::value_key(v))
-                {
-                    keys.push(v.clone());
+                Filter::And(fs) => Filter::And(self.resolve_all(ctx, resource, fs).await?),
+                Filter::Or(fs) => Filter::Or(self.resolve_all(ctx, resource, fs).await?),
+                Filter::Not(f) => {
+                    Filter::Not(Box::new(self.resolve_related(ctx, resource, *f).await?))
                 }
-            }
-            Ok((rel.source_attribute.clone(), keys))
+                leaf => leaf,
+            })
         })
+    }
+
+    async fn resolve_all(
+        &self,
+        ctx: &Context<impl Store>,
+        resource: &str,
+        filters: Vec<Filter>,
+    ) -> Result<Vec<Filter>> {
+        let mut out = Vec::with_capacity(filters.len());
+        for f in filters {
+            out.push(self.resolve_related(ctx, resource, f).await?);
+        }
+        Ok(out)
+    }
+
+    /// Resolve one relationship filter into the source resource's key-set: read
+    /// the destination resource under `filter` (scoped to the caller's tenant,
+    /// like any read), collect the matching destination-attribute keys, and
+    /// return `(source_attribute, keys)`. An **empty** `keys` is significant:
+    /// no related row matched, so the source read returns nothing.
+    async fn resolve_relation_filter(
+        &self,
+        ctx: &Context<impl Store>,
+        resource: &str,
+        relationship: &str,
+        filter: Filter,
+    ) -> Result<(String, Vec<Value>)> {
+        let relationships = self
+            .resource(resource)
+            .map(|r| r.relationships())
+            .unwrap_or_default();
+        let rel = relationships
+            .iter()
+            .find(|r| r.name == relationship)
+            .ok_or_else(|| {
+                Error::invalid(format!(
+                    "unknown relationship `{relationship}` in filter on `{resource}`"
+                ))
+            })?;
+        let destination = self
+            .resource(&rel.destination)
+            .ok_or_else(|| Error::UnknownResource(rel.destination.clone()))?;
+        validate_filter(
+            &filter,
+            &destination.attributes(),
+            &destination.relationships(),
+            &rel.destination,
+        )?;
+
+        let mut dest_query = Query::new(&rel.destination);
+        dest_query.filter = Some(self.resolve_related(ctx, &rel.destination, filter).await?);
+        self.scope_read_by_tenant(
+            &mut dest_query,
+            destination.tenant().as_ref(),
+            &rel.destination,
+            ctx.tenant(),
+            ctx.is_cross_tenant(),
+        )?;
+
+        let dest_rows = self.execute_query(ctx, &dest_query).await?;
+        let mut keys = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for row in &dest_rows {
+            if let Some(v) = row.get(&rel.destination_attribute)
+                && seen.insert(crate::value::value_key(v))
+            {
+                keys.push(v.clone());
+            }
+        }
+        Ok((rel.source_attribute.clone(), keys))
     }
 
     /// Resolve one relationship for a set of parent records, grouped by the
@@ -811,11 +842,10 @@ pub(super) type RelatedMap = HashMap<String, Vec<crate::resource::Loaded<Record>
 pub(super) type ResolveLoadsFut<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<RelatedMap>>> + Send + 'a>>;
 
-/// A resolved relationship-filter key-set: `(source_attribute, keys)`. The future
-/// is boxed because [`Domain::resolve_relation_filter`] recurses for multi-hop
-/// relationship filters.
-pub(super) type RelationKeySetFut<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(String, Vec<Value>)>> + Send + 'a>>;
+/// The boxed future [`Domain::resolve_related`] returns; boxed because it
+/// recurses for multi-hop relationship filters.
+pub(super) type ResolveFilterFut<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Filter>> + Send + 'a>>;
 
 /// Group dotted load paths by their first segment, preserving order and keeping
 /// each relationship's remaining sub-paths for the next level of recursion.
@@ -856,18 +886,47 @@ pub(super) fn distinct_source_keys(records: &[Record], attribute: &str) -> Vec<V
     values
 }
 
-/// Fold an `attr == value` constraint into a query bag's `eq` param (the
-/// reference layer's equality convention), merging into any existing `eq` map.
-/// Used by tenant scoping under the `Attribute` strategy.
-pub(super) fn fold_eq_param(params: &mut Record, attr: &str, value: Value) {
-    use crate::datalayer::memory::params::EQ;
-    let mut map = params
-        .get(EQ)
-        .and_then(Value::as_map)
-        .cloned()
-        .unwrap_or_default();
-    map.insert(attr.to_string(), value);
-    params.insert(EQ, Value::Map(map));
+/// Check a filter names only declared attributes of `resource`, and that each
+/// top-level [`Related`](Filter::Related) node names a declared relationship.
+/// The inner filter of a `Related` is checked against its own resource when it
+/// is resolved.
+pub(super) fn validate_filter(
+    filter: &Filter,
+    attrs: &[crate::attribute::Attribute],
+    relationships: &[Relationship],
+    resource: &str,
+) -> Result<()> {
+    for name in filter.attributes() {
+        if !attrs.iter().any(|a| a.name == name) {
+            return Err(Error::invalid(format!(
+                "cannot filter `{resource}` by `{name}`: no such attribute"
+            )));
+        }
+    }
+    check_related_names(filter, relationships, resource)
+}
+
+fn check_related_names(
+    filter: &Filter,
+    relationships: &[Relationship],
+    resource: &str,
+) -> Result<()> {
+    match filter {
+        Filter::Related { relationship, .. } => {
+            if relationships.iter().any(|r| &r.name == relationship) {
+                Ok(())
+            } else {
+                Err(Error::invalid(format!(
+                    "unknown relationship `{relationship}` in filter on `{resource}`"
+                )))
+            }
+        }
+        Filter::And(fs) | Filter::Or(fs) => fs
+            .iter()
+            .try_for_each(|f| check_related_names(f, relationships, resource)),
+        Filter::Not(f) => check_related_names(f, relationships, resource),
+        _ => Ok(()),
+    }
 }
 
 /// Hold a layer to the row bound it was handed.

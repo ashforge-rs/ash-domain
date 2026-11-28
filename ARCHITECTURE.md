@@ -21,9 +21,10 @@ trait on your own type.
   every path and is **default-deny with admit-on-affirmative** (an operation is
   forbidden unless some matching policy affirmatively allows it, and any matching
   policy may veto; running open takes an explicit `PolicySet::permissive()`), the
-  config is validated at `Domain::new`. Reads are an opaque param bag the data
-  layer interprets; the core defines no query language and evaluates nothing on a
-  layer's behalf, so keeping degradation explicit is the layer's responsibility.
+  config is validated at `Domain::new`. Reads carry a typed `Filter` whose
+  meaning the core defines, so every data layer returns the same rows for the
+  same read, and a layer that cannot execute part of one says so
+  (`Error::Unsupported`) instead of degrading silently.
 
 **Writes come in one row at a time or in a bounded batch.** `ActionInput::Batch`
 runs the *whole* per-row pipeline for every row — staging, the operation gate,
@@ -62,78 +63,62 @@ the seam above only *uses* whatever atomicity a `Store` provides.
 
 ---
 
-## Reads are a parameter bag, not a hand-built query
+## Reads are a filter the core defines
 
-The core does not ask the caller to assemble a filter tree, sort keys, and
-pagination by hand for every read. A read is issued as a **named action plus a
-bag of parameters** — the exact same shape a write already takes (`params:
-Record`). What those params *mean* — which attribute a `since` binds to, whether
-`limit` is capped, how `q` fans out into a filter — is decided by the read
-action's **`Preparation`s** and, ultimately, by the **`DataLayer`** that receives
-them. The caller writes a `Record`; the resource author and the layer author own
-the binding, validation, and translation.
+A read is a `Query`: the resource, a `Filter` that selects its rows, and the
+order, bound and page to return them in. Every part of it has a meaning the core
+defines and every `DataLayer` must honour, so the in-memory layer in a test and
+a SQL layer in production return the same rows for the same read.
 
 ```mermaid
 flowchart LR
-  CALLER["caller<br/>read(&quot;open&quot;, params)"] -->|"params: Record<br/>{ done: false, limit: 10 }"| ACT
+  CALLER["caller<br/>read::&lt;Todo&gt;().filter(…)"] -->|"Filter + params"| ACT
 
   subgraph resource["read action — resource-side"]
     direction TB
-    ACT["Query<br/>(named action + param bag<br/>+ tenant, actor)"]
-    PREPS["Preparation pipeline<br/>bind · validate · scope · cap"]
+    ACT["Query<br/>(filter · sort · limit · params)"]
+    PREPS["Preparation pipeline<br/>turn params into filters · scope · cap"]
     ACT --> PREPS
   end
 
-  PREPS -->|"bound read"| LAYER
+  PREPS -->|"+ tenant predicate<br/>Related → In"| LAYER
 
   subgraph layer["DataLayer — infrastructure-side"]
     direction TB
-    BIND["interpret param bag → native read<br/>(SQL WHERE, index scan, API call)"]
-    RESV["honours reserved params<br/>__ash_in (key-set) · tenant"]
-    BIND --- RESV
+    BIND["Filter → native read<br/>(SQL WHERE, index scan, API call)"]
   end
 
   LAYER["DataLayer.read(query)"] --> BIND
-  BIND -.->|"a param it can't execute<br/>is the layer's to surface"| DEGRADE["Error::Unsupported<br/>(no core fallback)"]
+  BIND -.->|"part of a query it can't execute"| DEGRADE["Error::Unsupported"]
 
   classDef req fill:#c99a3f,stroke:#997224,color:#1a1614;
   classDef store fill:#4a7c6f,stroke:#31564d,color:#fff;
   class CALLER,ACT,PREPS req;
-  class LAYER,BIND,RESV,DEGRADE store;
+  class LAYER,BIND,DEGRADE store;
 ```
 
-There is **no core query language**: `Query` carries a `resource`, an opaque
-`params: Record`, and a few executor-owned concerns (`load`, `tenant`,
-`aggregates`, `computed`). The core defines no filter algebra — a layer
-interprets the bag however it can (a SQL `WHERE`, an index scan, a custom wire
-frame), and the reference in-memory layer defines its own private interpretation
-of it. What the core *does* own, outside the bag, are the ordering and paging
-contract points every layer must honour: `limit`, `sort`, and one of `after`
-(keyset) or `offset`. Three consequences worth stating:
-
-- **Binding is the layer's contract, validation is the resource's.** A
-  `Preparation` rejects a malformed param bag (`Err` → `Error::Invalid`) before
-  the layer is touched; the layer decides how a *well-formed* bag becomes a
-  native read. A SQL layer compiles params to a prepared statement with bound
-  placeholders; the in-memory layer reads its own `eq`/`sort`/`limit`/`cursor`
-  param convention. Neither the caller nor the core hard-codes that mapping.
-- **Tenancy and the actor ride along, not in the bag.** The tenant discriminator
-  and the acting `actor` are set by the domain from the `Context`, not supplied
-  as free params — so a caller cannot spoof either by stuffing the `Record`.
-  Under the `Attribute` tenant strategy the domain folds the discriminator into
-  the bag (via the reference layer's `eq` convention) *and* sets `Query::tenant`;
-  a partitioning layer reads `Query::tenant` directly.
-- **A small reserved-param vocabulary is the one part of the bag the core
-  defines.** The executor issues its *own* internal reads — relationship loads
-  and relationship-scoped filters — through reserved keys (`query::reserved`): a
-  resolved key-set (`__ash_in`, "rows where `attr` ∈ `keys`") that **every layer
-  must honour** for loads to work, and an unresolved relationship filter
-  (`__ash_relates`) the domain resolves into a key-set before the layer runs.
-- **Degradation is the layer's responsibility, not the core's.** The core
-  doesn't negotiate capabilities or evaluate queries on a layer's behalf: it
-  hands the bag to `DataLayer::read` and trusts the layer to execute it or to
-  surface what it cannot (e.g. `Error::Unsupported`) rather than degrade
-  silently. A param a layer doesn't understand simply has no effect there.
+- **A small, SQL-shaped filter.** `Filter` is comparisons (`eq`, `ne`, `lt`,
+  `lte`, `gt`, `gte`), `in`, `is_null`, and `and` / `or` / `not`, with SQL's
+  null rules (a comparison against a null is unknown, three-valued logic). A
+  SQL layer translates it directly; a layer with no query language applies it
+  in process with `Filter::matches`, which is what the in-memory layer does.
+- **The domain checks every filter before the layer sees it.** Every attribute
+  a filter names must be declared on the resource (`Error::Invalid` otherwise),
+  so a layer can use them as column names. `Filter::Related` (rows related to a
+  row matching some filter) is resolved by the domain into an `In` over the join
+  key — reading the related rows under the caller's tenant — so layers never
+  handle relationships.
+- **Tenancy is a predicate, not a convention.** Under the `Attribute` tenant
+  strategy the domain adds `tenant_attr = tenant` to the filter, so any layer
+  that applies the filter is tenant-isolated. A partitioning layer reads
+  `Query::tenant` instead. The tenant and the actor come from the `Context`,
+  never from caller input.
+- **`params` are inputs for preparations, not filters.** A read action's
+  `Preparation`s may take free-form inputs — a search term, a flag — from
+  `Query::params` and turn them into filter predicates. Data layers ignore
+  `params`.
+- **Degradation is explicit.** A layer that cannot execute some part of a query
+  returns `Error::Unsupported` rather than returning a different set of rows.
 - **Every read is bounded.** `Query::limit` is the one bound the core owns and
   every layer must honour. A caller who sets it has stated a deliberate page
   size; a caller who doesn't gets the domain's `max_rows` ceiling
@@ -416,7 +401,7 @@ flowchart TB
     R1["bind params → read<br/>Preparations · tenant scope"]
     R2["policy check: Operation (read)<br/>(default-deny)"]
     R3["Extensions.before_read"]
-    R4[("DataLayer<br/>read<br/>(interprets the param bag)")]
+    R4[("DataLayer<br/>read<br/>(applies the filter)")]
     R5["Extensions.after_read<br/>attribute redaction → ReadReport"]
     R6["loaded shapes only:<br/>relationships · Aggregates · Computed<br/>(over the redacted rows;<br/>loads & aggregates re-authorized)"]
     R1 --> R2 --> R3 --> R4 --> R5 --> R6
@@ -475,11 +460,9 @@ Notes on the paths:
   `AuthorizedRead<_>`, `.load(…)`/`.aggregate(…)`/`.computed(…)` →
   `Vec<Loaded<_>>`, both → `AuthorizedRead<Loaded<_>>` (the pairing the older
   `read_authorized` / `read_loaded` entry points cannot express; they remain as
-  the underlying calls). `.filter(k, v)` params stay a layer-owned bag —
-  the builder adds no filter algebra over them (`.params(bag)` merges a whole
-  user-typed `IntoRecord` struct into the same bag: a compile-checked spelling,
-  still layer-owned meaning). Ordering and paging are the exception, because they
-  are core contract points rather than params: `.sort_asc`/`.sort_desc` with
+  the underlying calls). `.filter(f)` narrows the rows (repeated calls combine
+  with **and**); `.param(k, v)` / `.params(bag)` set inputs for the action's
+  preparations. Ordering and paging: `.sort_asc`/`.sort_desc` with
   either `.after(cursor)` or `.offset(n)`, finished by `.page()` or
   `.offset_page()`.
   `get(id)` and `explain()` are its one-row and dry-run terminals; typed
@@ -518,8 +501,9 @@ Notes on the paths:
   core ships no built-in attribute validation. A write action's registered
   `Validation`s run after `before_action`, before persist, and abort with
   `Error::Invalid` on rejection. Reads are authorized but not validated; read
-  *input* is instead shaped by the read action's `Preparation`s (a malformed
-  param bag aborts with `Error::Invalid` before the layer is touched).
+  *input* is instead checked by the domain (a filter or sort key naming an
+  undeclared attribute is `Error::Invalid`) and shaped by the read action's
+  `Preparation`s, before the layer is touched.
 - **Event delivery is post-commit and best-effort** (`W7`, `G4`). By the time
   handlers run, the write is committed and *cannot be rolled back*. Handlers
   fire in registration order; the first `Err` stops the rest and propagates as
@@ -544,16 +528,11 @@ Notes on the paths:
   computed *outputs* are themselves redactable under their declared names.
   Reads take `&Context` (shared), so relationship loads at each level, aggregate
   push-downs, and per-row computed fields all resolve concurrently.
-- **The layer owns query execution and any degradation.** The core hands the
-  whole param bag to `DataLayer::read` and evaluates nothing itself — there is no
-  capability negotiation and no in-core fallback. A layer executes what it can
-  and surfaces what it cannot (e.g. `Error::Unsupported`) rather than degrade
-  silently; a param it doesn't interpret simply has no effect. The one part of
-  the bag the core defines is the reserved-param set (`__ash_in` key-set,
-  `__ash_relates` relationship filter, plus `Query::tenant`) — a layer **must**
-  honour `__ash_in` for relationship loading to work. Relationship-scoped filters
-  (`__ash_relates`) are resolved into a key-set by the executor before the layer
-  runs, reading the related keys through the abstract data layer.
+- **The layer executes the query; the domain checks its shape.** Every read
+  reaches the layer through one point that verifies the filter names only
+  declared attributes and holds no unresolved `Related`. Relationship filters
+  are resolved into an `In` key-set by the executor first, reading the related
+  keys through the abstract data layer under the caller's tenant.
 - **Any authorize step** (`W2`, `R2`, `G1`) may be backed by an external engine behind a `Policy`;
   a backend failure fails closed as `Error::PolicyError`, distinct from a
   deliberate `Error::Forbidden`.
@@ -618,8 +597,7 @@ derived handler context can *reach*.
 
 A single `Todo` resource, declared with `#[derive(Resource)]`: the default CRUD
 actions, a **custom `complete` action** that carries its own typed method, one
-derived read value, an owner-only authorization rule, and a read issued as a
-**param bag** the resource binds. One block covers declaration, behavior, build,
+derived read value, an owner-only authorization rule, and a filtered read. One block covers declaration, behavior, build,
 and the ways an action is run — the derive-generated typed method *and* the
 single `handle_action` entry point they both wrap.
 
@@ -675,9 +653,8 @@ let app = Domain::new(
     DomainContext::new(),
 );
 
-// 4. Per request: a Context carrying who is acting. The data layer is the only
-//    thing that turns the param bag into a native read; here it's the reference
-//    in-memory layer, which reads its own `eq`/`sort`/`limit` param convention.
+// 4. Per request: a Context carrying who is acting, over a data layer — here the
+//    reference in-memory layer.
 let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 ctx.set_actor(current_user);
 
@@ -695,14 +672,13 @@ let todo: Todo = app
     .into_data::<Todo>()?;
 
 // 5c. Read — the typed builder names the resource once, by type; what you
-//     request decides what `.await` returns. `filter` params stay a layer-owned
-//     bag ({ done, limit } mean whatever the layer/preparations decide);
-//     `computed` moves the request into the loaded shape (rows come
-//     back as `Loaded<Todo>`, resolved over the redacted rows).
+//     request decides what `.await` returns. `computed` moves the request into
+//     the loaded shape (rows come back as `Loaded<Todo>`, resolved over the
+//     redacted rows).
 let open = app
     .read::<Todo>(&ctx)
-    .filter("done", false)
-    .filter("limit", 10)
+    .filter(Filter::eq("done", false))
+    .limit(10)
     .computed("age_days")
     .await?;
 
@@ -723,5 +699,4 @@ let stats = app.query(&ctx, StatsByOwner).await?;
 > compile-checked wrappers over the same `handle_action` the dynamic caller uses,
 > so the typed and by-name doors reach the identical authorized pipeline. The
 > `Domain` is `Send + Sync + Clone`, so `app` can be cloned across a thread pool:
-> one domain, a fresh `Context` per request, and each read is just a param bag the
-> resource and layer know how to bind.
+> one domain, a fresh `Context` per request.
