@@ -65,11 +65,16 @@ rows than it was asked for fails the read.
 
 `sort_asc` / `sort_desc` set the order. Sort keys must be declared attributes.
 
+- **The domain adds the primary key as the last sort key**, so the order never
+  has ties. You don't need to add it yourself.
+- **Nulls** come first in ascending order and last in descending order.
+
 There are two ways to page:
 
 - **Keyset (`.page()`, `.after(cursor)`)** — the default choice. A cursor
   remembers the last row's sort values, and the next page starts strictly after
-  them. Pages never skip or repeat rows, even while data changes.
+  them. Pages don't skip or repeat rows, even while other rows are added or
+  removed. (A row whose sort value changes between pages can move.)
 - **Offset (`.offset_page()`, `.offset(n)`)** — for jumping straight to page
   *n*. Weaker: a row inserted or removed earlier in the order shifts every later
   row, so a page can repeat or miss one.

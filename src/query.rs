@@ -105,6 +105,14 @@ pub struct Query {
     /// rows in some other order, because a bounded read of unordered rows is an
     /// arbitrary subset rather than a page. The domain validates every key names
     /// a declared attribute before the layer sees it.
+    ///
+    /// **Nulls** come first in ascending order and last in descending order
+    /// (SQLite's default; a PostgreSQL layer needs `NULLS FIRST` / `NULLS
+    /// LAST`). A [`after`](Query::after) cursor may hold a null, and resuming
+    /// must follow the same rule.
+    ///
+    /// The domain adds the primary key as the last key of every sorted read, so
+    /// the order the layer receives has no ties.
     pub sort: Vec<SortKey>,
     /// Resume a previous page: return only rows that fall **after** this cursor
     /// in the query's [`sort`](Query::sort) order.

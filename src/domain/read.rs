@@ -323,7 +323,6 @@ impl Domain {
         // Shape checks on the request itself, before anything observable: these
         // reject a malformed query no matter who asked, so they leak nothing a
         // denied caller could not already work out from the API surface.
-        validate_sort(&query, &R::attributes(), R::NAME)?;
         if let Some(filter) = &query.filter {
             validate_filter(filter, &R::attributes(), &R::relationships(), R::NAME)?;
         }
@@ -358,6 +357,10 @@ impl Domain {
         for prep in &def.preparations {
             prep.prepare(&mut query).await?;
         }
+        // After the preparations, which may add sort keys of their own: make the
+        // order total, then check the sort and paging position against it.
+        add_tie_breaker(&mut query, &R::attributes(), &R::primary_key());
+        validate_sort(&query, &R::attributes(), R::NAME)?;
         trace_event!(&self.trace_gate, "prepared");
         // Authorize before anything observable runs: policies judge the query as
         // the caller (plus the action's own preparations) shaped it; extensions
@@ -1019,12 +1022,33 @@ fn resume_after(records: &[Record], query: &Query) -> Option<crate::query::Curso
         return None;
     }
     let last = records.last()?;
-    query
-        .sort
-        .iter()
-        .map(|k| last.get(&k.attribute).cloned())
-        .collect::<Option<Vec<_>>>()
-        .map(crate::query::Cursor::from_keys)
+    Some(crate::query::Cursor::from_keys(
+        query
+            .sort
+            .iter()
+            .map(|k| last.get(&k.attribute).cloned().unwrap_or(Value::Null))
+            .collect(),
+    ))
+}
+
+/// Make a sorted read's order total by sorting on the primary key last.
+///
+/// A cursor records only the sort values of the last row of a page, and the
+/// next page starts strictly after them. With a sort that can tie, every row
+/// tied with that one would be skipped; with the unique key last, no two rows
+/// tie. The key takes the direction of the key before it, so a single-direction
+/// order stays one an index can serve.
+fn add_tie_breaker(query: &mut Query, attrs: &[crate::attribute::Attribute], pk: &str) {
+    let Some(last) = query.sort.last().map(|k| k.direction) else {
+        return;
+    };
+    if query.sort.iter().any(|k| k.attribute == pk) || !attrs.iter().any(|a| a.name == pk) {
+        return;
+    }
+    query.sort.push(crate::query::SortKey {
+        attribute: pk.to_string(),
+        direction: last,
+    });
 }
 
 /// Withhold rows whose match depended on a field hidden from the caller (see

@@ -23,6 +23,9 @@ impl DataLayer for MyStore {
    [Reads](reads.md). The tenant condition is in here, so skipping it leaks
    data (and the domain will fail the read when it notices).
 2. `query.sort` and `query.after`: order the rows, and start after the cursor.
+   Nulls come first ascending and last descending (PostgreSQL needs `NULLS
+   FIRST` / `NULLS LAST`), and a cursor may hold one. The primary key is
+   always the last sort key, so there are no ties.
 3. `query.offset`: skip that many rows.
 4. `query.limit`: return at most that many.
 

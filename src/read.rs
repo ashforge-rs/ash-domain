@@ -494,7 +494,6 @@ impl<'a, R: Resource, B: Store> ReadRequest<'a, R, B, NoLoad, NoReport> {
     /// # }
     /// ```
     pub async fn page(self) -> Result<Page<R::Data>> {
-        let sort = self.sort.clone();
         let (domain, ctx, action, mut query) = self.parts()?;
         let Some(limit) = query.limit else {
             // No page size: the whole result set comes back, so there is no
@@ -514,15 +513,33 @@ impl<'a, R: Resource, B: Store> ReadRequest<'a, R, B, NoLoad, NoReport> {
         let budget = domain.max_rows().map_or(u64::MAX, |m| u64::from(m.get()));
         let mut scanned: u64 = 0;
         let mut kept: Vec<crate::value::Record> = Vec::new();
+        // The order the read actually ran in: the caller's sort keys, any a
+        // preparation added, and the primary key as tie-breaker.
+        let mut sort;
         let more = loop {
             let window = limit - kept.len() as u32;
             query.limit = Some(window);
-            let (records, _, report) = domain
+            let (records, effective, report) = domain
                 .read_records::<R>(ctx, &action, query.clone())
                 .await?;
+            sort = effective.sort;
             let returned = (records.len() + report.withheld) as u64;
             kept.extend(records);
             let window_full = returned >= u64::from(window);
+            // A cursor is made of the sort values, so a hidden one (the primary
+            // key, or a key a preparation added) leaves no position to resume.
+            if window_full
+                && let Some(hidden) = report
+                    .redactions
+                    .iter()
+                    .find(|r| sort.iter().any(|k| k.attribute == r.attribute))
+            {
+                return Err(Error::Forbidden(format!(
+                    "cannot page `{}`: its sort key `{}` is hidden from this caller",
+                    R::NAME,
+                    hidden.attribute
+                )));
+            }
             if !window_full || kept.len() as u32 >= limit || report.withheld == 0 {
                 break window_full;
             }
@@ -745,13 +762,17 @@ impl<T> Page<T> {
         if !full {
             return None;
         }
-        // Every sort key must be present on the row, or the cursor would point
-        // at a position the layer cannot resume from.
-        let keys: Option<Vec<crate::value::Value>> = sort
+        // An absent attribute is a null, which has a defined place in the order
+        // (see `Query::sort`), so it is a position like any other.
+        let keys = sort
             .iter()
-            .map(|k| last.get(&k.attribute).cloned())
+            .map(|k| {
+                last.get(&k.attribute)
+                    .cloned()
+                    .unwrap_or(crate::value::Value::Null)
+            })
             .collect();
-        keys.map(crate::query::Cursor::from_keys)
+        Some(crate::query::Cursor::from_keys(keys))
     }
 }
 

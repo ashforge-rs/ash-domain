@@ -224,6 +224,19 @@ fn apply(query: &Query, mut records: Vec<Record>) -> Vec<Record> {
     records
 }
 
+/// Ascending order of two sort values. A null (or absent) value comes before
+/// every other, as [`Query::sort`] specifies, so the order is total.
+fn sort_order(a: Option<&Value>, b: Option<&Value>) -> Ordering {
+    let a = a.filter(|v| !v.is_null());
+    let b = b.filter(|v| !v.is_null());
+    match (a, b) {
+        (Some(x), Some(y)) => x.compare(y).unwrap_or(Ordering::Equal),
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+    }
+}
+
 /// Apply the sort order (`Query::sort`) and resume cursor (`Query::after`).
 /// `Query::offset` is applied by the caller, after this — it counts rows of the
 /// order established here. The domain has already checked that each key names
@@ -236,14 +249,7 @@ fn apply_core_order(query: &Query, mut records: Vec<Record>) -> Vec<Record> {
     // fall through to the next only on a tie.
     records.sort_by(|a, b| {
         for key in &query.sort {
-            let ord = match (a.get(&key.attribute), b.get(&key.attribute)) {
-                (Some(x), Some(y)) => x.compare(y).unwrap_or(Ordering::Equal),
-                // An absent value sorts before a present one, consistently in
-                // both directions so the order stays a total one.
-                (None, Some(_)) => Ordering::Less,
-                (Some(_), None) => Ordering::Greater,
-                (None, None) => Ordering::Equal,
-            };
+            let ord = sort_order(a.get(&key.attribute), b.get(&key.attribute));
             let ord = match key.direction {
                 SortDirection::Ascending => ord,
                 SortDirection::Descending => ord.reverse(),
@@ -266,10 +272,7 @@ fn apply_core_order(query: &Query, mut records: Vec<Record>) -> Vec<Record> {
         );
         records.retain(|r| {
             for (key, after) in query.sort.iter().zip(bound) {
-                let ord = match r.get(&key.attribute) {
-                    Some(v) => v.compare(after).unwrap_or(Ordering::Equal),
-                    None => Ordering::Less,
-                };
+                let ord = sort_order(r.get(&key.attribute), Some(after));
                 let ord = match key.direction {
                     SortDirection::Ascending => ord,
                     SortDirection::Descending => ord.reverse(),

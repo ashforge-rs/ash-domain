@@ -211,6 +211,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now produces random UUID v4 strings, as documented.
 - A typed read of a null value into a non-`Option` field (most often a field a
   policy hid) now names the field and says to make it an `Option`.
+- Fixed cursor paging silently losing rows. With a sort key that tied, every
+  row tied with the last row of a page was skipped (five equal rows, two per
+  page, returned two). The domain now adds the primary key as the last sort key
+  of every sorted read. Note that `Cursor::keys` therefore has one more value
+  for a layer, and a sort on a primary key hidden from the caller can be read
+  but not paged.
+- Fixed sorting and paging over null values: the in-memory layer treated null
+  as equal to every value, giving a wrong order and lost rows across pages.
+  Nulls now sort first ascending and last descending, and `Query::sort`
+  specifies this for every layer.
 - Fixed `Filter::matches` treating an empty `is_in` list as unknown for a null
   attribute; it is false, as in SQL. Found by a new property test that checks
   `Filter::matches` against SQLite over thousands of random filters.

@@ -605,12 +605,10 @@ async fn main() -> Result<()> {
     }
 
     // ── read: filter, sort, page ─────────────────────────────────────────────
-    // Sort by `id` last: a cursor needs an order with no ties.
     let mut pending = domain
         .read::<Todo>(&ctx)
         .filter(filter!(Todo: owner == "alice" && status != Status::Done))
         .sort_asc(field!(Todo: message))
-        .sort_asc(field!(Todo: id))
         .limit(1)
         .page()
         .await?;
@@ -625,7 +623,6 @@ async fn main() -> Result<()> {
             .read::<Todo>(&ctx)
             .filter(filter!(Todo: owner == "alice" && status != Status::Done))
             .sort_asc(field!(Todo: message))
-            .sort_asc(field!(Todo: id))
             .limit(1)
             .after(cursor)
             .page()
@@ -727,11 +724,8 @@ mod tests {
         let mut seen = Vec::new();
         let mut cursor = None;
         loop {
-            let mut read = domain
-                .read::<Todo>(&ctx)
-                .sort_desc("message")
-                .sort_asc("id")
-                .limit(1);
+            // Two rows share a message; the domain breaks the tie on `id`.
+            let mut read = domain.read::<Todo>(&ctx).sort_desc("message").limit(1);
             if let Some(cursor) = cursor {
                 read = read.after(cursor);
             }
@@ -742,7 +736,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(seen, ["t4", "t1", "t3", "t2"]);
+        assert_eq!(seen, ["t4", "t3", "t1", "t2"]);
     }
 
     #[tokio::test]
