@@ -62,6 +62,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.filter(Filter::eq(…))`, `.param("limit", n)` with `.limit(n)`, and
   `Query::relates(r, rel, bag)` with `Query::new(r).filter(Filter::related(rel, f))`.
 
+- `DataLayer::aggregate` takes the tenant-scoped `Query` of related rows and the
+  `group_by` attribute, in place of `(destination, destination_attribute, keys)`.
+  **Migration:** build the push-down from `query.filter` (which holds
+  `group_by IN (keys)` and the tenant predicate) and `query.resource`.
+
 ### Security
 
 - Fixed an authorization bypass: because write actions did not declare their
@@ -75,6 +80,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed relationship filters reading the related resource without tenant
   scoping, which let another tenant's rows decide which rows matched.
 - The SQLite example no longer builds SQL from caller-supplied column names.
+- Fixed relationship loads, many-to-many join hops and aggregates reading the
+  related resource without tenant scoping: loading a relationship returned
+  other tenants' related rows in full, and aggregates counted them. These reads
+  are now scoped like a direct read of the related resource (and, like one,
+  fail with `MissingTenant` when the context has no tenant).
+- The domain now rejects a read whose rows do not all carry the read's tenant
+  (`Error::DataLayer`), so a data layer that ignores the filter cannot leak rows
+  across tenants.
 
 ## [0.1.1] — 2026-11-14
 

@@ -974,19 +974,17 @@ impl<L: DataLayer> DataLayer for SpyLayer<L> {
 
     async fn aggregate(
         &self,
-        destination: &str,
-        destination_attribute: &str,
-        keys: &[Value],
+        query: &Query,
+        group_by: &str,
         aggregate: &Aggregate,
     ) -> Result<Option<HashMap<String, Value>>> {
         let call = Effect::new("read")
             .with("op", "aggregate")
-            .with("resource", destination.to_string());
+            .with("resource", query.resource.clone());
         self.guarded(
             call,
             self.reads,
-            self.inner
-                .aggregate(destination, destination_attribute, keys, aggregate),
+            self.inner.aggregate(query, group_by, aggregate),
         )
         .await
     }

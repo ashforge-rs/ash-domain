@@ -158,28 +158,29 @@ pub trait DataLayer: Send + Sync {
     /// Remove the record identified by `id`. Idempotent.
     async fn destroy(&self, resource: &str, pk: &str, id: &Value) -> Result<()>;
 
-    /// **Optional push-down:** compute `aggregate` over the records of
-    /// `destination` grouped by `destination_attribute`, for the given parent
-    /// `keys`, entirely in storage.
+    /// **Optional push-down:** compute `aggregate` over the rows matching
+    /// `query`, grouped by `group_by`, entirely in storage.
     ///
-    /// This is the hook a SQL layer overrides to turn "count each author's
-    /// posts" into one `SELECT author_id, COUNT(*) … WHERE author_id IN (…) GROUP
-    /// BY author_id` instead of loading every related row. Return
-    /// `Ok(Some(map))` keyed by [`value_key`](crate::value::value_key) of each
-    /// parent key, with the rolled-up [`Value`] for each; return `Ok(None)` (the
-    /// default) to decline, in which case the [`Domain`](crate::Domain) loads the
-    /// related rows and applies [`Aggregate::compute`] itself.
+    /// `query` is a read of the related resource whose filter is
+    /// `group_by IN (parent keys)` plus the tenant predicate, exactly as a load
+    /// of those rows would be — apply all of it. This is the hook a SQL layer
+    /// overrides to turn "count each author's posts" into one
+    /// `SELECT author_id, COUNT(*) … WHERE <filter> GROUP BY author_id` instead
+    /// of loading every related row. Return `Ok(Some(map))` keyed by
+    /// [`value_key`](crate::value::value_key) of each `group_by` value, with the
+    /// rolled-up [`Value`] for each; return `Ok(None)` (the default) to decline,
+    /// in which case the [`Domain`](crate::Domain) loads the related rows and
+    /// applies [`Aggregate::compute`] itself.
     ///
     /// A key absent from the returned map is treated as the aggregate's empty
     /// value (e.g. a count of `0`).
     async fn aggregate(
         &self,
-        destination: &str,
-        destination_attribute: &str,
-        keys: &[Value],
+        query: &Query,
+        group_by: &str,
         aggregate: &Aggregate,
     ) -> Result<Option<HashMap<String, Value>>> {
-        let _ = (destination, destination_attribute, keys, aggregate);
+        let _ = (query, group_by, aggregate);
         Ok(None)
     }
 }

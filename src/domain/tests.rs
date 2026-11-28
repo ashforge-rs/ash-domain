@@ -768,14 +768,25 @@ impl crate::datalayer::DataLayer for PushdownLayer {
     }
     async fn aggregate(
         &self,
-        _destination: &str,
-        _destination_attribute: &str,
-        keys: &[Value],
+        query: &Query,
+        _group_by: &str,
         _aggregate: &crate::aggregate::Aggregate,
     ) -> Result<Option<HashMap<String, Value>>> {
         self.aggregated
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Report 99 for every parent key, regardless of the real data.
+        // Report 99 for every parent key, regardless of the real data. The
+        // parent keys are the `In` of the key-set filter.
+        let keys = match &query.filter {
+            Some(Filter::In { values, .. }) => values.clone(),
+            Some(Filter::And(fs)) => fs
+                .iter()
+                .find_map(|f| match f {
+                    Filter::In { values, .. } => Some(values.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
         let map = keys
             .iter()
             .map(|k| (crate::value::value_key(k), Value::Int(99)))
@@ -5673,6 +5684,12 @@ impl Resource for Team {
     fn tenant() -> Option<TenantStrategy> {
         Some(TenantStrategy::Attribute("org_id".into()))
     }
+    fn aggregates() -> Vec<crate::aggregate::Aggregate> {
+        vec![crate::aggregate::Aggregate::count(
+            "member_count",
+            "members",
+        )]
+    }
 }
 
 struct TeamMember;
@@ -5767,4 +5784,105 @@ async fn related_filters_compose_with_other_predicates() {
         .filter_map(|r| r.get("id").and_then(Value::as_str))
         .collect();
     assert_eq!(ids, ["a1", "a3"]);
+}
+
+/// A layer that ignores the filter entirely.
+struct IgnoresFilter(InMemoryDataLayer);
+#[async_trait::async_trait]
+impl crate::datalayer::DataLayer for IgnoresFilter {
+    async fn create(&self, r: &str, pk: &str, rec: Record) -> Result<Record> {
+        self.0.create(r, pk, rec).await
+    }
+    async fn read(&self, q: &Query) -> Result<Vec<Record>> {
+        let mut bare = Query::new(&q.resource);
+        bare.limit = q.limit;
+        self.0.read(&bare).await
+    }
+    async fn get(&self, r: &str, pk: &str, id: &Value) -> Result<Option<Record>> {
+        self.0.get(r, pk, id).await
+    }
+    async fn update(&self, r: &str, pk: &str, id: &Value, c: &Record) -> Result<Record> {
+        self.0.update(r, pk, id, c).await
+    }
+    async fn destroy(&self, r: &str, pk: &str, id: &Value) -> Result<()> {
+        self.0.destroy(r, pk, id).await
+    }
+}
+
+/// A layer that ignores the filter cannot leak another tenant's rows: the
+/// domain checks the tenant attribute of what comes back.
+#[tokio::test]
+async fn a_layer_ignoring_the_tenant_predicate_fails_the_read() {
+    let d = domain();
+    let layer = Arc::new(IgnoresFilter(InMemoryDataLayer::new()));
+    let mut globex = Context::new(layer.clone()).with_tenant("globex");
+    d.create::<Note>(
+        &mut globex,
+        "create",
+        Record::from_iter([("title", "secret")]),
+    )
+    .await
+    .unwrap();
+
+    let acme = Context::new(layer.clone()).with_tenant("acme");
+    let read = d.read_as::<Note>(&acme, "read", Query::new("note")).await;
+    assert!(matches!(read, Err(Error::DataLayer { .. })), "{read:?}");
+
+    // A sanctioned cross-tenant read is not second-guessed.
+    let mut admin = Context::new(layer).with_tenant("acme");
+    admin.allow_cross_tenant();
+    assert_eq!(
+        d.read_as::<Note>(&admin, "read", Query::new("note"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// Regression: relationship loads read the related resource with no tenant
+/// predicate, returning another tenant's rows in full.
+#[tokio::test]
+async fn a_relationship_load_does_not_cross_tenants() {
+    let d = Domain::builder()
+        .register::<Team>()
+        .register::<TeamMember>()
+        .permissive()
+        .build();
+    let layer = Arc::new(InMemoryDataLayer::new());
+    let mut acme = Context::new(layer.clone()).with_tenant("acme");
+    let mut globex = Context::new(layer.clone()).with_tenant("globex");
+    d.create::<Team>(&mut acme, "create", Record::from_iter([("id", "t1")]))
+        .await
+        .unwrap();
+    for (id, ctx) in [("m-acme", &mut acme), ("m-globex", &mut globex)] {
+        d.create::<TeamMember>(
+            ctx,
+            "create",
+            Record::from_iter([("id", id), ("team_id", "t1"), ("role", "dev")]),
+        )
+        .await
+        .unwrap();
+    }
+    let rows = d
+        .read_loaded::<Team>(&acme, "read", Query::new("team").load(["members"]))
+        .await
+        .unwrap();
+    let members: Vec<_> = rows[0]
+        .get("members")
+        .iter()
+        .filter_map(|m| m.row.get("id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(members, ["m-acme"]);
+
+    // Aggregates over the relationship count this tenant's rows only.
+    let rows = d
+        .read_loaded::<Team>(
+            &acme,
+            "read",
+            Query::new("team").aggregates(["member_count"]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows[0].aggregate("member_count"), Some(&Value::Int(1)));
 }

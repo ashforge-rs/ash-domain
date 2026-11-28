@@ -167,8 +167,12 @@ impl Domain {
                 async move {
                     let keys = distinct_source_keys(records, &rel.source_attribute);
                     let dest_action = self.default_read_action(&rel.destination);
-                    let dest_query =
-                        Query::key_set(&rel.destination, &rel.destination_attribute, keys.clone());
+                    let dest_query = self.scoped_key_set(
+                        ctx,
+                        &rel.destination,
+                        &rel.destination_attribute,
+                        keys,
+                    )?;
                     self.authorize_read(
                         &rel.destination,
                         &dest_action,
@@ -179,7 +183,7 @@ impl Domain {
                     let pushed = ctx
                         .backend()
                         .layer()
-                        .aggregate(&rel.destination, &rel.destination_attribute, &keys, &agg)
+                        .aggregate(&dest_query, &rel.destination_attribute, &agg)
                         .await?;
                     Ok::<_, Error>(AggPlan { agg, rel, pushed })
                 }
@@ -419,12 +423,44 @@ impl Domain {
         // A caller-set bound is deliberate: pass it down untouched and hold the
         // layer to it. An unbounded read gets the domain's ceiling instead — see
         // `read_within_ceiling`.
-        let Some(limit) = query.limit else {
-            return self.read_within_ceiling(ctx, query).await;
+        let rows = match query.limit {
+            None => self.read_within_ceiling(ctx, query).await?,
+            Some(limit) => {
+                let rows = ctx.backend().layer().read(query).await?;
+                check_row_bound(&rows, limit, &query.resource)?;
+                rows
+            }
         };
-        let rows = ctx.backend().layer().read(query).await?;
-        check_row_bound(&rows, limit, &query.resource)?;
+        self.check_rows_tenant(&rows, query)?;
         Ok(rows)
+    }
+
+    /// Hold a layer to the tenant predicate it was handed: under the
+    /// [`Attribute`](crate::TenantStrategy::Attribute) strategy, every returned
+    /// row must carry the read's tenant. A layer that ignored the filter would
+    /// otherwise hand one tenant another tenant's rows; this turns that into an
+    /// error instead of a leak, the same way an overrun row bound is.
+    fn check_rows_tenant(&self, rows: &[Record], query: &Query) -> Result<()> {
+        let (false, Some(tenant)) = (query.across_tenants, query.tenant.as_ref()) else {
+            return Ok(());
+        };
+        let Some(strategy) = self.resource(&query.resource).and_then(|r| r.tenant()) else {
+            return Ok(());
+        };
+        let Some(attr) = strategy.attribute() else {
+            return Ok(());
+        };
+        if rows.iter().any(|row| row.get(attr) != Some(tenant)) {
+            return Err(Error::DataLayer {
+                message: format!(
+                    "data layer returned a row of `{}` outside the read's tenant: it must \
+                     apply Query::filter, which carries the tenant predicate",
+                    query.resource
+                ),
+                source: None,
+            });
+        }
+        Ok(())
     }
 
     /// Run a read that carries no bound of its own under
@@ -584,7 +620,8 @@ impl Domain {
             return self.load_through(ctx, rel, through, values).await;
         }
 
-        let query = Query::key_set(&rel.destination, &rel.destination_attribute, values);
+        let query =
+            self.scoped_key_set(ctx, &rel.destination, &rel.destination_attribute, values)?;
         let mut related = self.execute_query(ctx, &query).await?;
 
         // A loaded relation is a read of `rel.destination`; gate it like one,
@@ -613,6 +650,29 @@ impl Domain {
         Ok(grouped)
     }
 
+    /// A key-set read of `resource` (`attr` in `keys`), scoped to the context's
+    /// tenant exactly like a direct read of that resource. Every internal read
+    /// behind a relationship load or aggregate goes through here, so related
+    /// rows never cross tenants.
+    fn scoped_key_set(
+        &self,
+        ctx: &Context<impl Store>,
+        resource: &str,
+        attr: &str,
+        keys: Vec<Value>,
+    ) -> Result<Query> {
+        let mut query = Query::key_set(resource, attr, keys);
+        let strategy = self.resource(resource).and_then(|r| r.tenant());
+        self.scope_read_by_tenant(
+            &mut query,
+            strategy.as_ref(),
+            resource,
+            ctx.tenant(),
+            ctx.is_cross_tenant(),
+        )?;
+        Ok(query)
+    }
+
     /// Resolve a `many_to_many` relationship in two hops: read the join
     /// resource for the parent keys, then read the destination resource for the
     /// keys those join rows point at, and group destination rows back under each
@@ -625,8 +685,12 @@ impl Domain {
         source_values: Vec<Value>,
     ) -> Result<HashMap<String, Vec<Record>>> {
         // Hop 1: join rows whose source key is one of the parents'.
-        let join_query =
-            Query::key_set(&through.resource, &through.source_attribute, source_values);
+        let join_query = self.scoped_key_set(
+            ctx,
+            &through.resource,
+            &through.source_attribute,
+            source_values,
+        )?;
         let join_rows = self.execute_query(ctx, &join_query).await?;
         if join_rows.is_empty() {
             return Ok(HashMap::new());
@@ -639,7 +703,8 @@ impl Domain {
         }
 
         // Hop 2: the destination rows, indexed by their join key.
-        let dest_query = Query::key_set(&rel.destination, &rel.destination_attribute, dest_keys);
+        let dest_query =
+            self.scoped_key_set(ctx, &rel.destination, &rel.destination_attribute, dest_keys)?;
         let mut dest_rows = self.execute_query(ctx, &dest_query).await?;
 
         // The destination rows are what the caller sees; gate them like a read
