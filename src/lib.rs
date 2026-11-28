@@ -655,6 +655,7 @@ pub use ash_domain_macros::ValueEnum;
 /// | `#[preparation]` | `async fn f(query: &mut Query) -> Result<()>`                    | [`Preparation`] |
 /// | `#[policy]`      | `fn f(req: &PolicyRequest) -> Decision`                          | [`Policy`] |
 /// | `#[handler]`     | `async fn f(cs: &mut Changeset, ctx: &mut HandlerContext) -> Result<Value>` | [`GenericHandler`] |
+/// | `#[computer]`    | `async fn f(row: &Record) -> Result<Value>`                      | [`Computer`] |
 ///
 /// ```
 /// use std::sync::Arc;
@@ -704,7 +705,7 @@ pub use ash_domain_macros::ValueEnum;
 /// # }).unwrap();
 /// ```
 #[cfg(feature = "derive")]
-pub use ash_domain_macros::{change, handler, policy, preparation, validation};
+pub use ash_domain_macros::{change, computer, handler, policy, preparation, validation};
 
 /// Compile-time guarantees of the derive and step attributes, checked as
 /// `compile_fail` doctests.

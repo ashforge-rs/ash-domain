@@ -10,7 +10,7 @@
 //! #[derive(Resource, Default)]
 //! #[resource(name = "note")]
 //! struct Note {
-//!     #[attribute(primary_key, uuid)]
+//!     #[attribute(primary_key)]
 //!     id: String,
 //!     title: String,
 //!     #[attribute(default = false)]
@@ -84,15 +84,15 @@ enum Conv {
 /// Derive `ash_domain::Resource` (plus `FromRecord` / `IntoRecord`) for a struct
 /// with named fields.
 ///
-/// Container attribute: `#[resource(name = "...")]`.
-/// Field attributes: `#[attribute(primary_key, private, uuid, timestamp,
-/// created_timestamp, updated_timestamp, column = "...", embed,
+/// Container attributes: `#[resource(name = "...", table = "...", tenant =
+/// "...", tenant_layer, actions = path)]`, and the repeatable `#[action(...)]`,
+/// `#[relationship(...)]`, `#[aggregate(...)]` and `#[computed(...)]`.
+/// Field attributes: `#[attribute(primary_key, version, embed, enumerate,
 /// default = <literal>)]`. The core runs no built-in attribute validation;
-/// enforce presence/ranges/formats in a
-/// `Validation` on the action.
+/// enforce presence/ranges/formats in a `Validation` on the action.
 #[proc_macro_derive(
     Resource,
-    attributes(resource, attribute, relationship, aggregate, action)
+    attributes(resource, attribute, relationship, aggregate, action, computed)
 )]
 pub fn derive_resource(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -152,11 +152,26 @@ fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::To
     let custom_action_defs = parse_custom_actions(&input.attrs)?;
 
     let fields = named_fields(&input, "Resource")?;
-    let (attribute_tokens, from_fields, into_fields, primary_key_name) = build_fields(fields)?;
+    let (attribute_tokens, from_fields, into_fields, keys) = build_fields(fields)?;
+    let computed_tokens = parse_computed(&input.attrs)?;
+    let version_method = keys.version.map(|name| {
+        quote! {
+            fn version_attribute() -> ::std::option::Option<::std::string::String> {
+                ::std::option::Option::Some(#name.to_string())
+            }
+        }
+    });
+    let computed_method = (!computed_tokens.is_empty()).then(|| {
+        quote! {
+            fn computed() -> ::std::vec::Vec<::ash_domain::Computed> {
+                ::std::vec![ #(#computed_tokens),* ]
+            }
+        }
+    });
 
     // Emit a `primary_key()` override when a field carried `#[attribute(primary_key)]`;
     // otherwise inherit the trait default (`"id"`).
-    let primary_key_method = primary_key_name.map(|name| {
+    let primary_key_method = keys.primary_key.map(|name| {
         quote! {
             fn primary_key() -> ::std::string::String {
                 #name.to_string()
@@ -215,6 +230,8 @@ fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::To
             #table_method
             #tenant_method
             #primary_key_method
+            #version_method
+            #computed_method
 
             fn relationships() -> ::std::vec::Vec<::ash_domain::Relationship> {
                 ::std::vec![ #(#relationship_tokens),* ]
@@ -429,7 +446,7 @@ fn expand_typed_query(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 /// needs the full CRUD action set.
 #[proc_macro_derive(
     Projection,
-    attributes(resource, attribute, relationship, aggregate, action)
+    attributes(resource, attribute, relationship, aggregate, action, computed)
 )]
 pub fn derive_projection(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -498,8 +515,15 @@ type FieldTokens = (
     Vec<proc_macro2::TokenStream>,
     Vec<proc_macro2::TokenStream>,
     Vec<proc_macro2::TokenStream>,
-    Option<String>,
+    FieldKeys,
 );
+
+/// The fields that carried `#[attribute(primary_key)]` / `#[attribute(version)]`.
+#[derive(Default)]
+struct FieldKeys {
+    primary_key: Option<String>,
+    version: Option<String>,
+}
 
 fn build_fields(
     fields: &syn::punctuated::Punctuated<syn::Field, syn::token::Comma>,
@@ -507,7 +531,7 @@ fn build_fields(
     let mut attribute_tokens = Vec::new();
     let mut from_fields = Vec::new();
     let mut into_fields = Vec::new();
-    let mut primary_key_name: Option<String> = None;
+    let mut keys = FieldKeys::default();
 
     for field in fields {
         let field_ident = field.ident.as_ref().expect("named field has an ident");
@@ -526,7 +550,14 @@ fn build_fields(
                 if meta.path.is_ident("primary_key") {
                     // No longer an attribute field — it names the resource's PK,
                     // emitted as a `Resource::primary_key()` override below.
-                    primary_key_name = Some(field_name.clone());
+                    keys.primary_key = Some(field_name.clone());
+                } else if meta.path.is_ident("version") {
+                    // The optimistic-concurrency row version, emitted as a
+                    // `Resource::version_attribute()` override.
+                    if keys.version.is_some() {
+                        return Err(meta.error("only one field may be the `version`"));
+                    }
+                    keys.version = Some(field_name.clone());
                 } else if meta.path.is_ident("default") {
                     let lit: Lit = meta.value()?.parse()?;
                     default_value = Some(lit_to_value(&lit)?);
@@ -690,7 +721,7 @@ fn build_fields(
         into_fields.push(into_stmt);
     }
 
-    Ok((attribute_tokens, from_fields, into_fields, primary_key_name))
+    Ok((attribute_tokens, from_fields, into_fields, keys))
 }
 
 /// Derive `ash_domain::Embeddable` (plus `FromRecord` / `IntoRecord`) for a struct
@@ -711,7 +742,7 @@ fn expand_embeddable(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
     let fields = named_fields(&input, "Embeddable")?;
-    let (attribute_tokens, from_fields, into_fields, _pk) = build_fields(fields)?;
+    let (attribute_tokens, from_fields, into_fields, _keys) = build_fields(fields)?;
 
     Ok(quote! {
         impl #impl_generics ::ash_domain::Embeddable for #ident #ty_generics #where_clause {
@@ -1490,6 +1521,36 @@ fn parse_custom_actions(
     Ok(defs)
 }
 
+/// Parse repeatable `#[computed(name = "...", with = <expr>)]` container
+/// attributes into `Computed::new(name, Arc::new(expr))` expressions. `with` is
+/// any expression implementing `Computer` — typically a function marked
+/// `#[ash_domain::computer]`.
+fn parse_computed(attrs: &[syn::Attribute]) -> syn::Result<Vec<proc_macro2::TokenStream>> {
+    let mut out = Vec::new();
+    for attr in attrs {
+        if !attr.path().is_ident("computed") {
+            continue;
+        }
+        let mut name: Option<String> = None;
+        let mut with: Option<syn::Expr> = None;
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("name") {
+                name = Some(str_value(&meta)?);
+            } else if meta.path.is_ident("with") {
+                with = Some(meta.value()?.parse()?);
+            } else {
+                return Err(meta
+                    .error("unknown `computed` option (expected `name = \"...\"` or `with = …`)"));
+            }
+            Ok(())
+        })?;
+        let name = name.ok_or_else(|| err(attr, "`computed` requires `name = \"...\"`"))?;
+        let with = with.ok_or_else(|| err(attr, "`computed` requires `with = …`"))?;
+        out.push(quote!(::ash_domain::Computed::new(#name, ::std::sync::Arc::new(#with))));
+    }
+    Ok(out)
+}
+
 // ── pipeline steps as functions ─────────────────────────────────────────────
 
 /// Which trait a step attribute implements, and how.
@@ -1500,6 +1561,7 @@ enum Step {
     Preparation,
     Policy,
     Handler,
+    Computer,
 }
 
 impl Step {
@@ -1510,6 +1572,7 @@ impl Step {
             Step::Preparation => "preparation",
             Step::Policy => "policy",
             Step::Handler => "handler",
+            Step::Computer => "computer",
         }
     }
 
@@ -1522,6 +1585,7 @@ impl Step {
             Step::Handler => {
                 "async fn name(cs: &mut Changeset, ctx: &mut HandlerContext) -> Result<Value>"
             }
+            Step::Computer => "async fn name(row: &Record) -> Result<Value>",
         }
     }
 
@@ -1618,6 +1682,11 @@ fn expand_step(
                 async fn authorize(&self, #inputs) #output #block
             }
         },
+        Step::Computer => quote! {
+            impl ::ash_domain::aggregate::Computer for #name {
+                async fn compute(&self, #inputs) #output #block
+            }
+        },
         Step::Handler => quote! {
             impl ::ash_domain::action::GenericHandler for #name {
                 async fn run(
@@ -1695,6 +1764,16 @@ pub fn preparation(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn policy(attr: TokenStream, item: TokenStream) -> TokenStream {
     expand_step(Step::Policy, attr, item)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Write a computed field's `Computer` as a function:
+/// `async fn name(row: &Record) -> Result<Value>`. Name it in
+/// `#[computed(name = "…", with = name)]`. See [`macro@change`].
+#[proc_macro_attribute]
+pub fn computer(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand_step(Step::Computer, attr, item)
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
 }

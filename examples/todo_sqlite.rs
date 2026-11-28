@@ -35,7 +35,7 @@ use ash_domain::attribute::Attribute;
 use ash_domain::datalayer::DataLayer;
 use ash_domain::query::{Query, SortDirection};
 use ash_domain::value::{FromValue, Record, Value, value_key};
-use ash_domain::{ActionDef, Context, Domain, Error, Filter, Resource, Result, ValueEnum};
+use ash_domain::{ActionDef, Context, Domain, Error, Filter, Resource, Result, ValueEnum, record};
 use async_trait::async_trait;
 use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::{Row, SqlitePool};
@@ -120,18 +120,12 @@ fn row_to_record(row: &sqlx::sqlite::SqliteRow) -> Result<Record> {
     // canonical string form.
     let status: Status = Status::from_value(&status_str)?;
 
-    let mut rec = Record::new();
-    rec.insert("id".to_string(), Value::from(row.get::<String, _>("id")));
-    rec.insert(
-        "owner".to_string(),
-        Value::from(row.get::<String, _>("owner")),
-    );
-    rec.insert(
-        "message".to_string(),
-        Value::from(row.get::<String, _>("message")),
-    );
-    rec.insert("status".to_string(), Value::from(status));
-    Ok(rec)
+    Ok(record! {
+        id: row.get::<String, _>("id"),
+        owner: row.get::<String, _>("owner"),
+        message: row.get::<String, _>("message"),
+        status: status,
+    })
 }
 
 /// A required string column off a `Record`. Caller data is validated, never
@@ -339,9 +333,7 @@ async fn sandbox_demo() -> Result<()> {
 
     // A committed create: recorded as a "write" (outcome "ok") and — post-commit
     // — as an "event". The id comes from the seeded generator: same seed, same id.
-    let mut todo = Record::new();
-    todo.insert("owner".to_string(), Value::from("alice"));
-    todo.insert("message".to_string(), Value::from("water plants"));
+    let todo = record! { owner: "alice", message: "water plants" };
     let created = domain.create::<Todo>(&mut ctx, todo.clone()).await?;
     println!(
         "sandbox    created {:?} (deterministic id)",
@@ -401,10 +393,7 @@ async fn main() -> Result<()> {
     // This example flows raw `Record`s (rather than a derived struct) to keep the
     // spotlight on the `DataLayer` seam; the ergonomic verbs still apply. The
     // status is set as a typed `Status` — `Value::from(status)` is its wire form.
-    let mut new_todo = Record::new();
-    new_todo.insert("owner".to_string(), Value::from("alice"));
-    new_todo.insert("message".to_string(), Value::from("buy milk"));
-    new_todo.insert("status".to_string(), Value::from(Status::InProgress));
+    let new_todo = record! { owner: "alice", message: "buy milk", status: Status::InProgress };
 
     let created = domain.create::<Todo>(&mut ctx, new_todo).await?;
     let id = created.get("id").cloned().unwrap_or(Value::Null);

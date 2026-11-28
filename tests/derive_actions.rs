@@ -224,3 +224,68 @@ async fn a_function_policy_gates_operations() {
     let err = d.destroy::<Todo>(&mut ctx, todo.id).await.unwrap_err();
     assert!(matches!(err, Error::Forbidden(_)), "{err:?}");
 }
+
+// ── `#[attribute(version)]` and `#[computed(...)]` ───────────────────────
+
+#[ash_domain::computer]
+async fn title_len(row: &Record) -> Result<Value> {
+    let len = row.get("title").and_then(Value::as_str).map_or(0, str::len);
+    Ok(Value::Int(len as i64))
+}
+
+#[derive(Resource, Default, Debug)]
+#[resource(name = "doc")]
+#[computed(name = "title_len", with = title_len)]
+struct Doc {
+    #[attribute(primary_key)]
+    id: String,
+    title: String,
+    #[attribute(version, default = 0)]
+    rev: i64,
+}
+
+#[test]
+fn version_and_computed_are_declared() {
+    assert_eq!(Doc::version_attribute().as_deref(), Some("rev"));
+    let computed: Vec<String> = Doc::computed().into_iter().map(|c| c.name).collect();
+    assert_eq!(computed, ["title_len"]);
+}
+
+#[tokio::test]
+async fn a_stale_version_is_a_conflict() {
+    let d = Domain::builder().register::<Doc>().permissive().build();
+    let mut ctx = ctx();
+    let doc = d
+        .create::<Doc>(&mut ctx, ash_domain::record! { title: "a" })
+        .await
+        .unwrap();
+    // Update at the version we read; then again at the same, now stale, version.
+    let fresh = d
+        .update::<Doc>(
+            &mut ctx,
+            doc.id.clone(),
+            ash_domain::record! { title: "b", rev: doc.rev },
+        )
+        .await
+        .unwrap();
+    assert_eq!(fresh.rev, doc.rev + 1);
+    let stale = d
+        .update::<Doc>(
+            &mut ctx,
+            doc.id,
+            ash_domain::record! { title: "c", rev: doc.rev },
+        )
+        .await;
+    assert!(matches!(stale, Err(Error::Conflict { .. })), "{stale:?}");
+}
+
+#[tokio::test]
+async fn a_computed_field_resolves_on_read() {
+    let d = Domain::builder().register::<Doc>().permissive().build();
+    let mut ctx = ctx();
+    d.create::<Doc>(&mut ctx, ash_domain::record! { title: "hello" })
+        .await
+        .unwrap();
+    let rows = d.read::<Doc>(&ctx).computed("title_len").await.unwrap();
+    assert_eq!(rows[0].computed("title_len"), Some(&Value::Int(5)));
+}

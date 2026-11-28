@@ -648,14 +648,14 @@ ctx.set_actor(current_user);
 
 // 5a. Write via the typed verb — returns a typed `Todo`, not a Record.
 let todo: Todo =
-    app.create::<Todo>(&mut ctx, Record::from_iter([("title", "Ship v1")])).await?;
+    app.create::<Todo>(&mut ctx, record! { title: "Ship v1" }).await?;
 
 // 5b. The SAME action via the single entry point, by name; the outcome carries
 //     raw Records, projected back with `.into_data()`. `create` above is
 //     exactly this call, wrapped.
 let todo: Todo = app
     .run::<Todo>(&mut ctx, "create",
-        ActionInput::create(Record::from_iter([("title", "Ship v1")])))
+        ActionInput::create(record! { title: "Ship v1" }))
     .await?
     .into_data::<Todo>()?;
 

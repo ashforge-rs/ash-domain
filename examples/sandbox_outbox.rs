@@ -146,16 +146,17 @@ impl EventHandler for OutboxHandler {
             .cloned()
             .ok_or_else(|| Error::invalid("staged record has no id"))?;
 
-        let mut row = Record::new();
         // A relay reads rows back by id; reusing the order's id keys the outbox
-        // row to the write it announces, and makes the pairing assertable.
-        row.insert("id", id.clone());
-        row.insert("resource", event.resource.clone());
-        row.insert("action", event.action.clone());
-        // The payload a relay republishes. A real outbox would serialize the
-        // whole record; one field keeps the example's log readable.
-        row.insert("payload", record.get("sku").cloned().unwrap_or(Value::Null));
-        row.insert("at", event.at);
+        // row to the write it announces, and makes the pairing assertable. The
+        // payload is what a relay republishes — a real outbox would serialize
+        // the whole record; one field keeps the example's log readable.
+        let row = ash_domain::record! {
+            id: id.clone(),
+            resource: event.resource.clone(),
+            action: event.action.clone(),
+            payload: record.get("sku").cloned(),
+            at: event.at,
+        };
         txn.create("outbox", "id", row).await?;
         Ok(())
     }
@@ -192,8 +193,7 @@ async fn place_order(
     ctx: &mut Context<impl ash_domain::Store>,
     sku: &str,
 ) -> Result<Value> {
-    let mut params = Record::new();
-    params.insert("sku", sku);
+    let params = ash_domain::record! { sku: sku };
     let order = domain
         .run::<Order>(ctx, "create", ActionInput::create(params))
         .await?

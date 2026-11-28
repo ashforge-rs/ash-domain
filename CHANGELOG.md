@@ -15,8 +15,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   …) replaces that default. A step on a kind that never runs it is a compile
   error. `#[resource(actions = path)]` appends hand-built `ActionDef`s.
 - Attribute macros `#[ash_domain::change]`, `#[validation]`, `#[preparation]`,
-  `#[policy]` and `#[handler]` turn a plain function into a type implementing
-  `Change`, `Validation`, `Preparation`, `Policy` or `GenericHandler`.
+  `#[policy]`, `#[handler]` and `#[computer]` turn a plain function into a type
+  implementing `Change`, `Validation`, `Preparation`, `Policy`,
+  `GenericHandler` or `Computer`.
+- `#[attribute(version)]` marks a field as the resource's optimistic-concurrency
+  row version (`Resource::version_attribute`), and
+  `#[computed(name = "...", with = …)]` declares a computed field
+  (`Resource::computed`) — both previously required a hand-written impl.
+- `record!` also accepts `name: value` pairs (`record! { title: "x", done: false }`)
+  alongside `"key" => value`.
+- `impl From<Option<T>> for Value`: `None` becomes `Value::Null`.
 
 ### Changed (breaking)
 

@@ -204,6 +204,13 @@ impl From<Vec<Value>> for Value {
         Value::List(v)
     }
 }
+/// `None` is [`Value::Null`]; `Some(v)` is `v`'s value — so an optional field
+/// goes straight into a [`Record`] or [`record!`](crate::record).
+impl<T: Into<Value>> From<Option<T>> for Value {
+    fn from(v: Option<T>) -> Self {
+        v.map_or(Value::Null, Into::into)
+    }
+}
 
 /// Extract a concrete Rust value from a [`Value`].
 ///
@@ -370,8 +377,8 @@ impl IntoRecord for Record {
     }
 }
 
-/// Build a [`Record`] from `key => value` pairs — the literal form of
-/// [`Record::from_iter`], without its one-value-type-per-call limit.
+/// Build a [`Record`] literal — [`Record::from_iter`] without its
+/// one-value-type-per-call limit.
 ///
 /// `Record::from_iter` takes an iterator, so every pair must share a single
 /// value type; mixing a `&str` and a `bool` means wrapping each value in
@@ -381,6 +388,11 @@ impl IntoRecord for Record {
 /// ```
 /// use ash_domain::{record, Record, Value};
 ///
+/// // `name: value` for attribute names…
+/// let rec = record! { title: "Ship v1", done: false, priority: 3, owner: None::<String> };
+/// assert_eq!(rec.get("owner"), Some(&Value::Null)); // `None` is `Null`
+///
+/// // …or `key => value`, when the key is an expression.
 /// let rec = record! {
 ///     "title" => "Ship v1",
 ///     "done" => false,
@@ -409,6 +421,11 @@ impl IntoRecord for Record {
 #[macro_export]
 macro_rules! record {
     () => { $crate::Record::new() };
+    ( $( $key:ident : $value:expr ),+ $(,)? ) => {{
+        let mut record = $crate::Record::new();
+        $( record.insert(::core::stringify!($key), $value); )+
+        record
+    }};
     ( $( $key:expr => $value:expr ),+ $(,)? ) => {{
         let mut record = $crate::Record::new();
         $( record.insert($key, $value); )+
