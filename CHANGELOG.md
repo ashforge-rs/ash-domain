@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An `EventStager` now runs even when no `EventHandler` is registered. Before,
+  a domain with only a stager committed its writes and staged nothing, without
+  an error, so its outbox stayed empty. Registering both (as the docs' examples
+  did) hid it. Released versions have the bug: until you upgrade, register an
+  event handler that does nothing next to your stager.
+
 ### Added
 
 - `#[action(...)]` on `#[derive(Resource)]` attaches behaviour: `change = …`,

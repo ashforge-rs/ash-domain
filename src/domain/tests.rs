@@ -4313,6 +4313,35 @@ async fn a_staged_event_commits_with_the_row() {
 }
 
 #[tokio::test]
+async fn a_stager_needs_no_event_handler() {
+    // An outbox is complete on its own: the relay publishes, so a domain may
+    // well register no post-commit handler at all.
+    let store = TxStore::new();
+    let outbox = Arc::new(OutboxWriter::new(false));
+    let d = Domain::new(
+        DomainConfig {
+            resources: vec![erase::<Doc>()],
+            policies: PolicySet::permissive(),
+            event_stagers: vec![outbox.clone()],
+            ..DomainConfig::default()
+        },
+        DomainContext::new(),
+    );
+    let mut ctx = Context::new(store.clone());
+
+    d.create_as::<Doc>(
+        &mut ctx,
+        "create",
+        Record::from_iter([("id", "d1"), ("title", "one")]),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(outbox.counts(), (1, 0), "staged, with nothing to handle");
+    assert_eq!(store.committed_count("outbox"), 1);
+}
+
+#[tokio::test]
 async fn a_failed_staging_rolls_the_write_back() {
     // Staging runs *before* the commit, so a handler that cannot record the
     // event undoes the action rather than leaving a row nobody announced.

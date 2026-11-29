@@ -698,9 +698,7 @@ impl Domain {
             return Ok(());
         }
         for (cs, result) in staged.iter().zip(results.iter()) {
-            let Some(event) = self.build_event(cs, result) else {
-                continue;
-            };
+            let event = self.build_event(cs, result);
             for stager in self.stagers.iter() {
                 stager.stage(&event, layer).await?;
             }
@@ -767,9 +765,10 @@ impl Domain {
     pub(super) async fn emit_event(&self, cs: &Changeset, result: &ActionOutcome) -> Result<()> {
         // No registered handler means no observer; the fact still occurred, but
         // producing an event nobody receives is pure overhead, so skip building it.
-        let Some(event) = self.build_event(cs, result) else {
+        if self.emitter.handler_count() == 0 {
             return Ok(());
-        };
+        }
+        let event = self.build_event(cs, result);
         // Fan out through the shared emitter so commit-path and out-of-band
         // events deliver identically: best-effort, in-process, un-retried, and
         // the first handler `Err` stops the rest and surfaces to the caller — it
@@ -777,13 +776,11 @@ impl Domain {
         self.emitter.emit(event).await
     }
 
-    /// Build the [`DomainEvent`] for a finished action, or `None` when no
-    /// handler is registered to receive it. Shared by the post-commit emit and
-    /// the pre-commit staging pass so both describe the action identically.
-    fn build_event(&self, cs: &Changeset, result: &ActionOutcome) -> Option<DomainEvent> {
-        if self.emitter.handler_count() == 0 {
-            return None;
-        }
+    /// Build the [`DomainEvent`] for a finished action. Shared by the
+    /// post-commit emit and the pre-commit staging pass so both describe the
+    /// action identically. Each caller skips it when it has no one to tell:
+    /// stagers and handlers are independent.
+    fn build_event(&self, cs: &Changeset, result: &ActionOutcome) -> DomainEvent {
         let records = match (result, cs.kind) {
             (ActionOutcome::Record(r), _) => vec![r.clone()],
             (ActionOutcome::Records(rs), _) => rs.clone(),
@@ -791,7 +788,7 @@ impl Domain {
             (ActionOutcome::Unit, _) => cs.original.clone().into_iter().collect(),
             _ => Vec::new(),
         };
-        Some(DomainEvent {
+        DomainEvent {
             resource: cs.resource.clone(),
             action: cs.action.clone(),
             kind: cs.kind,
@@ -799,7 +796,7 @@ impl Domain {
             tenant: cs.tenant.clone(),
             records,
             at: self.clock.now_millis(),
-        })
+        }
     }
 }
 
