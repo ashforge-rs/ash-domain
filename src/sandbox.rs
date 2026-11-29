@@ -835,9 +835,12 @@ impl<L> SpyLayer<L> {
         F: std::future::Future<Output = Result<T>> + Send,
         T: Send,
     {
-        // A replay of already-recorded transactional writes: run it, record
-        // nothing. The call was logged when it was issued.
-        let record = record && !self.replaying.load(Ordering::Relaxed);
+        // A replay of transactional writes being committed: just run it. The
+        // call was logged, and any fault decided, when it was issued; a fault
+        // now would leave the transaction half applied.
+        if self.replaying.load(Ordering::Relaxed) {
+            return run.await;
+        }
         if let Some(err) = self.decide(&call) {
             if record {
                 self.log
@@ -1005,7 +1008,13 @@ impl<L: DataLayer> DataLayer for SpyLayer<L> {
 /// The transaction is **buffered**: writes issued through it are held and
 /// applied to the inner layer on `commit`, and dropped on `rollback`. That is
 /// what makes a rolled-back write genuinely invisible afterwards, which is the
-/// property the domain's rollback path depends on — and what
+/// property the domain's rollback path depends on. A [`FaultPlan`] fails such a
+/// write when it is issued, as it would outside a transaction. The buffer is
+/// not checked against the store until commit, and commit applies it one write
+/// at a time: if the inner layer itself refuses one (a duplicate key, say), the
+/// commit fails but the earlier writes stay. To test a failure, inject it.
+///
+/// That a rollback leaves nothing behind is what
 /// [`Conformance::check_store`](crate::datalayer::conformance::Conformance::check_store)
 /// verifies.
 ///
@@ -1030,6 +1039,9 @@ pub struct TransactionalSpyStore<L> {
     /// wrapped [`SpyLayer`] does not record them a second time. `None` when the
     /// wrapped layer is not a `SpyLayer` and therefore records nothing anyway.
     replay: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The wrapped [`SpyLayer`]'s fault plan, which governs writes inside a
+    /// transaction just as it does writes outside one.
+    write_faults: Option<FaultPlan>,
 }
 
 impl<L> TransactionalSpyStore<L> {
@@ -1044,11 +1056,15 @@ impl<L> TransactionalSpyStore<L> {
             log,
             faults: None,
             replay: None,
+            write_faults: None,
         }
     }
 
     /// Consult `faults` before `begin`/`commit`/`rollback`; a `Some(error)`
     /// decision fails that step (recorded with outcome `"fault"`).
+    ///
+    /// A write inside a transaction is checked when it is issued, against the
+    /// wrapped [`SpyLayer`]'s plan, or against this one if the layer has none.
     #[must_use]
     pub fn with_faults(mut self, faults: FaultPlan) -> Self {
         self.faults = Some(faults);
@@ -1067,11 +1083,13 @@ impl<L> TransactionalSpyStore<SpyLayer<L>> {
     /// point it was issued.
     pub fn over_spy(layer: Arc<SpyLayer<L>>, log: EffectLog) -> Self {
         let replay = Some(layer.replay_flag());
+        let write_faults = layer.faults.clone();
         Self {
             layer,
             log,
             faults: None,
             replay,
+            write_faults,
         }
     }
 }
@@ -1094,6 +1112,7 @@ impl<L: DataLayer + 'static> crate::context::Store for TransactionalSpyStore<L> 
             layer: self.layer.clone() as Arc<dyn DataLayer>,
             log: self.log.clone(),
             faults: self.faults.clone(),
+            write_faults: self.write_faults.clone().or_else(|| self.faults.clone()),
             replay: self.replay.clone(),
             buffered: Mutex::new(Vec::new()),
         })))
@@ -1126,6 +1145,7 @@ struct SpyTransaction {
     layer: Arc<dyn DataLayer>,
     log: EffectLog,
     faults: Option<FaultPlan>,
+    write_faults: Option<FaultPlan>,
     replay: Option<Arc<std::sync::atomic::AtomicBool>>,
     buffered: Mutex<Vec<Staged>>,
 }
@@ -1135,31 +1155,38 @@ impl SpyTransaction {
         self.faults.as_ref().and_then(|f| f.decide(call))
     }
 
-    fn stage(&self, op: Staged) {
+    /// Record the write `call` and buffer `op`, unless the fault plan fails
+    /// it, in which case it is recorded as a fault and nothing is buffered.
+    fn stage(&self, call: Effect, op: Staged) -> Result<()> {
+        let call = call.with("in_txn", true);
+        if let Some(err) = self.write_faults.as_ref().and_then(|f| f.decide(&call)) {
+            self.log
+                .record(call.with("outcome", "fault").with("error", err.to_string()));
+            return Err(err);
+        }
+        self.log.record(call.with("outcome", "ok"));
         self.buffered
             .lock()
             .expect("spy transaction poisoned")
             .push(op);
+        Ok(())
     }
 }
 
 #[async_trait]
 impl DataLayer for SpyTransaction {
     async fn create(&self, resource: &str, pk: &str, record: Record) -> Result<Record> {
-        self.log.record(
-            Effect::new("write")
-                .with("op", "create")
-                .with("resource", resource.to_string())
-                .with("in_txn", true)
-                .with("id", record.get(pk).cloned().unwrap_or(Value::Null))
-                .with("data", record.clone())
-                .with("outcome", "ok"),
-        );
-        self.stage(Staged::Create {
+        let call = Effect::new("write")
+            .with("op", "create")
+            .with("resource", resource.to_string())
+            .with("id", record.get(pk).cloned().unwrap_or(Value::Null))
+            .with("data", record.clone());
+        let op = Staged::Create {
             resource: resource.to_string(),
             pk: pk.to_string(),
             record: record.clone(),
-        });
+        };
+        self.stage(call, op)?;
         // Echo the row as a layer would, without making it durable yet.
         Ok(record)
     }
@@ -1182,21 +1209,18 @@ impl DataLayer for SpyTransaction {
         id: &Value,
         changes: &Record,
     ) -> Result<Record> {
-        self.log.record(
-            Effect::new("write")
-                .with("op", "update")
-                .with("resource", resource.to_string())
-                .with("in_txn", true)
-                .with("id", id.clone())
-                .with("changes", changes.clone())
-                .with("outcome", "ok"),
-        );
-        self.stage(Staged::Update {
+        let call = Effect::new("write")
+            .with("op", "update")
+            .with("resource", resource.to_string())
+            .with("id", id.clone())
+            .with("changes", changes.clone());
+        let op = Staged::Update {
             resource: resource.to_string(),
             pk: pk.to_string(),
             id: id.clone(),
             changes: changes.clone(),
-        });
+        };
+        self.stage(call, op)?;
         // The merged row a caller expects back: prior state plus the changes.
         let mut merged = self.layer.get(resource, pk, id).await?.unwrap_or_default();
         for (field, value) in changes.iter() {
@@ -1206,20 +1230,16 @@ impl DataLayer for SpyTransaction {
     }
 
     async fn destroy(&self, resource: &str, pk: &str, id: &Value) -> Result<()> {
-        self.log.record(
-            Effect::new("write")
-                .with("op", "destroy")
-                .with("resource", resource.to_string())
-                .with("in_txn", true)
-                .with("id", id.clone())
-                .with("outcome", "ok"),
-        );
-        self.stage(Staged::Destroy {
+        let call = Effect::new("write")
+            .with("op", "destroy")
+            .with("resource", resource.to_string())
+            .with("id", id.clone());
+        let op = Staged::Destroy {
             resource: resource.to_string(),
             pk: pk.to_string(),
             id: id.clone(),
-        });
-        Ok(())
+        };
+        self.stage(call, op)
     }
 }
 
@@ -1246,7 +1266,11 @@ impl crate::datalayer::Transaction for SpyTransaction {
         if let Some(flag) = &self.replay {
             flag.store(false, Ordering::Relaxed);
         }
-        applied?;
+        if let Err(err) = applied {
+            self.log
+                .record(call.with("outcome", "error").with("error", err.to_string()));
+            return Err(err);
+        }
         self.log
             .record(call.with("outcome", "ok").with("applied", count as i64));
         Ok(())

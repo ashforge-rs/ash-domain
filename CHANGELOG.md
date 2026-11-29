@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With the `trace` feature, action futures are `Send` again, so actions can run
   in an HTTP handler or a spawned task. Spans are now attached to the future
   instead of held as an entered guard across `.await`s.
+- In the `sandbox`, a fault aimed at a write inside a transaction now fails that
+  write when it is issued. Before, it fired while commit applied the buffered
+  writes: earlier ones stayed applied, and the log showed every write as `ok`
+  with no commit or rollback. A commit that fails while applying is now recorded.
 
 ### Added
 

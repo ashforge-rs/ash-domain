@@ -221,6 +221,52 @@ async fn a_staging_failure_rolls_the_write_back() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_faulted_write_inside_a_transaction_fails_there_and_leaves_nothing() -> Result<()> {
+    let sb = Sandbox::new();
+    let outbox = Arc::new(OutboxHandler);
+    let domain = note_domain(sb.builder().event_stager(outbox));
+    let layer = sb.layer();
+    let store =
+        ash_domain::sandbox::TransactionalSpyStore::over_spy(layer.clone(), sb.effects.clone())
+            .with_faults(sb.faults.clone());
+    let mut ctx = ash_domain::Context::new(store);
+
+    // The outbox row is the second write: the note is already in the
+    // transaction when this fails.
+    sb.faults.set(|call| {
+        (call.kind == "write" && call.get_str("resource") == Some("outbox"))
+            .then(|| Error::data_layer("injected: outbox unavailable"))
+    });
+
+    let err = domain
+        .run::<Note>(
+            &mut ctx,
+            "create",
+            ActionInput::create(Record::from_iter([("id", "n1"), ("body", "hello")])),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::DataLayer { .. }), "{err:?}");
+
+    // Neither row is durable...
+    sb.faults.clear();
+    assert!(layer.get("note", "id", &Value::from("n1")).await?.is_none());
+    assert!(
+        layer
+            .get("outbox", "id", &Value::from("evt-create"))
+            .await?
+            .is_none()
+    );
+    // ...and the log says what happened: the write that failed, then a rollback.
+    let failed = expect_one!(sb.effects, "write", resource: "outbox")?;
+    assert_eq!(failed.get_str("outcome"), Some("fault"));
+    assert_eq!(failed.get("in_txn"), Some(&Value::Bool(true)));
+    expect_one!(sb.effects, "txn", op: "rollback", discarded: 1i64)?;
+    expect_none!(sb.effects, "txn", op: "commit")?;
+    Ok(())
+}
+
 /// A versioned resource, to prove the conditional write is visible in the log.
 struct Acct;
 
