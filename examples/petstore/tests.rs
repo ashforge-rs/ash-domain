@@ -1,59 +1,149 @@
-//! Tests against a real PostgreSQL, each in a schema of its own:
+//! The same tests on both stores, each in a database of its own: a SQLite file,
+//! or a PostgreSQL schema.
 //!
 //! ```sh
+//! cargo test --example petstore                         # SQLite
 //! docker compose -f examples/petstore/compose.yaml up -d --wait
-//! cargo test --example petstore -- --include-ignored
+//! cargo test --example petstore -- --include-ignored    # and PostgreSQL
 //! ```
 //!
-//! `DATABASE_URL` points them elsewhere. Without `--include-ignored` they are
-//! reported as ignored, so a plain `cargo test` needs no database.
+//! A `postgres:` `DATABASE_URL` points the PostgreSQL tests elsewhere. Without
+//! `--include-ignored` they are reported as ignored, so a plain `cargo test`
+//! needs no database server.
+
+use std::path::PathBuf;
 
 use ash_domain::datalayer::conformance::Conformance;
-use ash_domain::{Context, Error, record};
+use ash_domain::value::{Record, Value};
+use ash_domain::{Context, Error, Query, Store, record};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use clap::Parser;
 use serde_json::{Value as Json, json};
-use sqlx::Row;
 use tower::ServiceExt;
 
 use crate::cli::{self, Cli, Command};
-use crate::db::{Kind, PgStore, TABLES, Table};
+use crate::db::{Db, Kind, StoreKind, TABLES, Table, to_json};
 use crate::domain::{self, Order, User};
-use crate::{DATABASE_URL, api, env, ops};
+use crate::{DATABASE_URL, api, ops};
 
 const KEY: &str = "test-key";
 
-/// A store working in a new, empty schema called after the test.
-async fn connect(name: &str, tables: &'static [Table]) -> PgStore {
-    let url = env("DATABASE_URL", DATABASE_URL);
-    let schema = format!("test_{name}_{}", std::process::id());
-    let admin = PgStore::connect(&url, TABLES, None)
-        .await
-        .expect("PostgreSQL is running; see the module docs");
-    for sql in [
-        format!("DROP SCHEMA IF EXISTS {schema} CASCADE"),
-        format!("CREATE SCHEMA {schema}"),
-    ] {
-        sqlx::query(&sql).execute(admin.pool()).await.unwrap();
+/// Define each test twice: on SQLite, and on PostgreSQL.
+macro_rules! on_both_stores {
+    ($($test:ident),* $(,)?) => {
+        mod sqlite {
+            $(
+                #[tokio::test]
+                async fn $test() {
+                    super::$test(super::StoreKind::Sqlite).await;
+                }
+            )*
+        }
+        mod postgres {
+            $(
+                #[tokio::test]
+                #[ignore = "needs PostgreSQL"]
+                async fn $test() {
+                    super::$test(super::StoreKind::Postgres).await;
+                }
+            )*
+        }
+    };
+}
+
+on_both_stores!(
+    the_layer_and_store_pass_the_conformance_kit,
+    cursor_paging_visits_every_row_once_with_nulls,
+    every_change_writes_one_event,
+    a_change_and_its_event_commit_together_or_not_at_all,
+    refused_writes_leave_no_rows_and_no_events,
+    a_batch_of_users_is_all_or_nothing,
+    concurrent_writes_all_land,
+    passwords_are_hashed_and_never_leave,
+    the_pet_and_store_operations,
+    the_cli_does_what_the_api_does,
+    the_cli_user_commands,
+    the_cli_is_held_to_the_same_rules,
+);
+
+/// A SQLite test database, removed when the test is done.
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn new(name: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("petstore-test-{name}-{}.db", std::process::id()));
+        let file = Self(path);
+        file.remove();
+        file
     }
-    PgStore::connect(&url, tables, Some(&schema)).await.unwrap()
+
+    fn remove(&self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut path = self.0.clone().into_os_string();
+            path.push(suffix);
+            // Usually there is nothing to remove.
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+/// A store of `kind` serving `tables`, in a new, empty place called after the
+/// test. Keep the second value alive as long as the store.
+async fn connect(kind: StoreKind, name: &str, tables: &'static [Table]) -> (Db, Option<TempFile>) {
+    match kind {
+        StoreKind::Sqlite => {
+            let file = TempFile::new(name);
+            let url = format!("sqlite:{}", file.0.display());
+            (Db::sqlite(&url, tables).await.unwrap(), Some(file))
+        }
+        StoreKind::Postgres => {
+            let url = std::env::var("DATABASE_URL")
+                .ok()
+                .filter(|url| url.starts_with("postgres"))
+                .unwrap_or_else(|| DATABASE_URL.to_string());
+            let schema = format!("test_{name}_{}", std::process::id());
+            let admin = Db::postgres(&url, TABLES, None)
+                .await
+                .expect("PostgreSQL is running; see the module docs");
+            let reset = format!("DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}");
+            // Leaked to be `'static`: once per test.
+            admin.execute(reset.leak()).await.unwrap();
+            let db = Db::postgres(&url, tables, Some(&schema)).await.unwrap();
+            (db, None)
+        }
+    }
 }
 
 struct Shop {
     router: Router,
     app: ops::App,
-    store: PgStore,
+    store: Db,
+    _file: Option<TempFile>,
 }
 
 impl Shop {
-    async fn open(name: &str) -> Self {
-        let store = connect(name, TABLES).await;
+    async fn open(kind: StoreKind, name: &str) -> Self {
+        let (store, file) = connect(kind, name, TABLES).await;
+        store.migrate().await.unwrap();
+        // Creating the tables again changes nothing.
         store.migrate().await.unwrap();
         let app = ops::App::new(store.clone(), KEY);
         let router = api::router(app.clone());
-        Self { router, app, store }
+        Self {
+            router,
+            app,
+            store,
+            _file: file,
+        }
     }
 
     async fn send(
@@ -109,30 +199,39 @@ impl Shop {
         cli::run(&self.app, ctx, operation, &mut stdin.as_bytes()).await
     }
 
+    /// Every stored row of `resource`, read past the domain and its policies.
+    async fn rows(&self, resource: &str) -> Vec<Record> {
+        let mut rows = self
+            .store
+            .layer()
+            .read(&Query::new(resource))
+            .await
+            .unwrap();
+        rows.sort_by_key(|row| row.get("id").and_then(Value::as_int));
+        rows
+    }
+
     /// The outbox, oldest first, as `(resource, action, payload)`.
     async fn events(&self) -> Vec<(String, String, Json)> {
-        sqlx::query("SELECT resource, action, payload::text AS payload FROM events ORDER BY id")
-            .fetch_all(self.store.pool())
+        let text = |row: &Record, name: &str| {
+            let value = row.get(name).and_then(Value::as_str);
+            value.unwrap_or_default().to_string()
+        };
+        self.rows("events")
             .await
-            .unwrap()
             .iter()
             .map(|row| {
-                let payload: String = row.get("payload");
                 (
-                    row.get("resource"),
-                    row.get("action"),
-                    serde_json::from_str(&payload).unwrap(),
+                    text(row, "resource"),
+                    text(row, "action"),
+                    to_json(row.get("payload").unwrap()),
                 )
             })
             .collect()
     }
 
-    async fn count(&self, table: &str) -> i64 {
-        sqlx::query(&format!("SELECT count(*) AS n FROM {table}"))
-            .fetch_one(self.store.pool())
-            .await
-            .unwrap()
-            .get("n")
+    async fn count(&self, resource: &str) -> usize {
+        self.rows(resource).await.len()
     }
 }
 
@@ -159,22 +258,26 @@ const SCRATCH: &[Table] = &[Table {
     ],
 }];
 
-#[tokio::test]
-#[ignore = "needs PostgreSQL"]
-async fn the_layer_and_store_pass_the_conformance_kit() {
-    let store = connect("conformance", SCRATCH).await;
-    sqlx::query(
-        "CREATE TABLE scratch (\
-            id TEXT COLLATE \"C\" PRIMARY KEY, \
-            label TEXT COLLATE \"C\", \
-            __ash_conf_version BIGINT NOT NULL DEFAULT 0)",
-    )
-    .execute(store.pool())
-    .await
-    .unwrap();
+async fn the_layer_and_store_pass_the_conformance_kit(kind: StoreKind) {
+    let (store, _file) = connect(kind, "conformance", SCRATCH).await;
+    let table = match kind {
+        StoreKind::Postgres => {
+            "CREATE TABLE scratch (\
+                id TEXT COLLATE \"C\" PRIMARY KEY, \
+                label TEXT COLLATE \"C\", \
+                __ash_conf_version BIGINT NOT NULL DEFAULT 0)"
+        }
+        StoreKind::Sqlite => {
+            "CREATE TABLE scratch (\
+                id TEXT PRIMARY KEY, \
+                label TEXT, \
+                __ash_conf_version INTEGER NOT NULL DEFAULT 0) STRICT"
+        }
+    };
+    store.execute(table).await.unwrap();
     let kit = Conformance::new("scratch", "id");
 
-    let layer = kit.check(ash_domain::Store::layer(&store)).await;
+    let layer = kit.check(store.layer()).await;
     assert!(layer.is_conformant(), "{layer}");
     assert!(layer.passed().contains(&"honours-conditional-write"));
 
@@ -184,10 +287,8 @@ async fn the_layer_and_store_pass_the_conformance_kit() {
 
 /// Cursor paging over a nullable column, which the domain allows and the layer
 /// has to get right in both directions.
-#[tokio::test]
-#[ignore = "needs PostgreSQL"]
-async fn cursor_paging_visits_every_row_once_with_nulls() {
-    let shop = Shop::open("paging").await;
+async fn cursor_paging_visits_every_row_once_with_nulls(kind: StoreKind) {
+    let shop = Shop::open(kind, "paging").await;
     let domain = domain::build();
     let mut ctx = Context::new(shop.store.clone()).with_actor(record! { role: "staff" });
     let names = [Some("b"), None, Some("a"), None, Some("b")];
@@ -225,14 +326,18 @@ async fn cursor_paging_visits_every_row_once_with_nulls() {
         }
         assert_eq!(seen, expected, "descending: {descending}");
     }
+
+    // An offset needs no limit.
+    let mut query = Query::new("user");
+    query.offset = Some(2);
+    let rest = shop.store.layer().read(&query).await.unwrap();
+    assert_eq!(rest.len(), 3);
 }
 
 // ── the outbox ───────────────────────────────────────────────────────────────
 
-#[tokio::test]
-#[ignore = "needs PostgreSQL"]
-async fn every_change_writes_one_event() {
-    let shop = Shop::open("events").await;
+async fn every_change_writes_one_event(kind: StoreKind) {
+    let shop = Shop::open(kind, "events").await;
     shop.ok("POST", "/pet", Some(doggie(10))).await;
     shop.ok("POST", "/pet/10?status=sold", None).await;
     shop.ok("DELETE", "/pet/10", None).await;
@@ -252,40 +357,31 @@ async fn every_change_writes_one_event() {
     // A destroy carries the row as it was.
     assert_eq!(events[2].2["name"], "doggie");
 
-    let row = sqlx::query(
-        "SELECT resource_id, kind, actor ->> 'role' AS role, \
-                occurred_at > now() - interval '1 minute' AS recent \
-         FROM events ORDER BY id LIMIT 1",
-    )
-    .fetch_one(shop.store.pool())
-    .await
-    .unwrap();
-    assert_eq!(row.get::<i64, _>("resource_id"), 10);
-    assert_eq!(row.get::<String, _>("kind"), "create");
-    assert_eq!(row.get::<String, _>("role"), "staff");
-    assert!(row.get::<bool, _>("recent"));
+    let first = &shop.rows("events").await[0];
+    let json = |name: &str| to_json(first.get(name).unwrap());
+    assert_eq!(json("resource_id"), 10);
+    assert_eq!(json("kind"), "create");
+    assert_eq!(json("actor"), json!({ "role": "staff" }));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let at = first.get("occurred_at").and_then(Value::as_int).unwrap();
+    assert!((now - at).abs() < 60_000, "{at} is not about {now}");
 }
 
-#[tokio::test]
-#[ignore = "needs PostgreSQL"]
-async fn a_change_and_its_event_commit_together_or_not_at_all() {
-    let shop = Shop::open("atomic").await;
+async fn a_change_and_its_event_commit_together_or_not_at_all(kind: StoreKind) {
+    let shop = Shop::open(kind, "atomic").await;
     // Make the outbox insert fail, after the pet row has been written.
-    sqlx::query("ALTER TABLE events ADD CONSTRAINT refuse CHECK (resource <> 'pet')")
-        .execute(shop.store.pool())
-        .await
-        .unwrap();
+    shop.store.execute("DROP TABLE events").await.unwrap();
 
     let (status, body) = shop.send("POST", "/pet", Some(KEY), Some(doggie(10))).await;
     assert!(!status.is_success(), "{body}");
     assert_eq!(shop.count("pet").await, 0, "the pet was rolled back");
-    assert_eq!(shop.count("events").await, 0);
 }
 
-#[tokio::test]
-#[ignore = "needs PostgreSQL"]
-async fn refused_writes_leave_no_rows_and_no_events() {
-    let shop = Shop::open("refused").await;
+async fn refused_writes_leave_no_rows_and_no_events(kind: StoreKind) {
+    let shop = Shop::open(kind, "refused").await;
 
     // No key, or the wrong one.
     for key in [None, Some("wrong")] {
@@ -307,9 +403,13 @@ async fn refused_writes_leave_no_rows_and_no_events() {
     assert_eq!(shop.count("events").await, 0);
 
     shop.ok("POST", "/pet", Some(doggie(10))).await;
-    let order = json!({ "petId": 10, "shipDate": "not a date" });
-    let (status, body) = shop.send("POST", "/store/order", None, Some(order)).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    // Dates the database might read anyway are refused by the domain, as is one
+    // that leaves the calendar once moved to UTC.
+    for date in ["not a date", "tomorrow", "9999-12-31T23:00:00-05:00"] {
+        let order = json!({ "petId": 10, "shipDate": date });
+        let (status, body) = shop.send("POST", "/store/order", None, Some(order)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{date}: {body}");
+    }
     // A duplicate id.
     let (status, _) = shop.send("POST", "/pet", Some(KEY), Some(doggie(10))).await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -318,14 +418,12 @@ async fn refused_writes_leave_no_rows_and_no_events() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     assert_eq!(shop.count("pet").await, 1);
-    assert_eq!(shop.count("orders").await, 0);
+    assert_eq!(shop.count("order").await, 0);
     assert_eq!(shop.count("events").await, 1, "only the one pet create");
 }
 
-#[tokio::test]
-#[ignore = "needs PostgreSQL"]
-async fn a_batch_of_users_is_all_or_nothing() {
-    let shop = Shop::open("batch").await;
+async fn a_batch_of_users_is_all_or_nothing(kind: StoreKind) {
+    let shop = Shop::open(kind, "batch").await;
     let user = |name: &str| json!({ "username": name, "password": "secret" });
 
     let duplicate = json!([user("ada"), user("bo"), user("ada")]);
@@ -333,7 +431,7 @@ async fn a_batch_of_users_is_all_or_nothing() {
         .send("POST", "/user/createWithList", None, Some(duplicate))
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(shop.count("users").await, 0);
+    assert_eq!(shop.count("user").await, 0);
     assert_eq!(shop.count("events").await, 0);
 
     shop.ok(
@@ -342,16 +440,24 @@ async fn a_batch_of_users_is_all_or_nothing() {
         Some(json!([user("ada"), user("bo")])),
     )
     .await;
-    assert_eq!(shop.count("users").await, 2);
+    assert_eq!(shop.count("user").await, 2);
     assert_eq!(shop.count("events").await, 2, "one per row");
+}
+
+async fn concurrent_writes_all_land(kind: StoreKind) {
+    let shop = Shop::open(kind, "concurrent").await;
+    let adds = (1..=25).map(|id| shop.send("POST", "/pet", Some(KEY), Some(doggie(id))));
+    for (status, body) in futures::future::join_all(adds).await {
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert_eq!(shop.count("pet").await, 25);
+    assert_eq!(shop.count("events").await, 25);
 }
 
 // ── the API ──────────────────────────────────────────────────────────────────
 
-#[tokio::test]
-#[ignore = "needs PostgreSQL"]
-async fn passwords_are_hashed_and_never_leave() {
-    let shop = Shop::open("users").await;
+async fn passwords_are_hashed_and_never_leave(kind: StoreKind) {
+    let shop = Shop::open(kind, "users").await;
     let user = json!({ "username": "ada", "firstName": "Ada", "password": "s3cret" });
     let created = shop.ok("POST", "/user", Some(user)).await;
     let read = shop.ok("GET", "/user/ada", None).await;
@@ -359,11 +465,8 @@ async fn passwords_are_hashed_and_never_leave() {
         assert!(body.get("password").is_none(), "{body}");
     }
 
-    let hash: String = sqlx::query("SELECT password FROM users")
-        .fetch_one(shop.store.pool())
-        .await
-        .unwrap()
-        .get("password");
+    let users = shop.rows("user").await;
+    let hash = users[0].get("password").and_then(Value::as_str).unwrap();
     assert!(hash.starts_with("$argon2"), "{hash}");
 
     let login = |password: &str| format!("/user/login?username=ada&password={password}");
@@ -391,10 +494,8 @@ async fn passwords_are_hashed_and_never_leave() {
     }
 }
 
-#[tokio::test]
-#[ignore = "needs PostgreSQL"]
-async fn the_pet_and_store_operations() {
-    let shop = Shop::open("store").await;
+async fn the_pet_and_store_operations(kind: StoreKind) {
+    let shop = Shop::open(kind, "store").await;
     let added = shop.ok("POST", "/pet", Some(doggie(10))).await;
     assert_eq!(added, doggie(10));
     // Without an id, one is generated.
@@ -462,10 +563,8 @@ async fn printed(shop: &Shop, args: &[&str], stdin: &str) -> Json {
     serde_json::from_str(&output).unwrap_or_else(|e| panic!("{args:?}: {e}: {output}"))
 }
 
-#[tokio::test]
-#[ignore = "needs PostgreSQL"]
-async fn the_cli_does_what_the_api_does() {
-    let shop = Shop::open("cli").await;
+async fn the_cli_does_what_the_api_does(kind: StoreKind) {
+    let shop = Shop::open(kind, "cli").await;
     let staff = ["--api-key", KEY];
     let as_staff = |args: &[&'static str]| [&staff[..], args].concat();
 
@@ -557,10 +656,8 @@ async fn the_cli_does_what_the_api_does() {
     );
 }
 
-#[tokio::test]
-#[ignore = "needs PostgreSQL"]
-async fn the_cli_user_commands() {
-    let shop = Shop::open("cli_users").await;
+async fn the_cli_user_commands(kind: StoreKind) {
+    let shop = Shop::open(kind, "cli_users").await;
     let staff = ["--api-key", KEY];
 
     let create = ["user", "create", "ada", "--password-stdin"];
@@ -606,13 +703,11 @@ async fn the_cli_user_commands() {
         shop.cli(&["user", "logout"], "").await.unwrap(),
         "logged out"
     );
-    assert_eq!(shop.count("users").await, 2);
+    assert_eq!(shop.count("user").await, 2);
 }
 
-#[tokio::test]
-#[ignore = "needs PostgreSQL"]
-async fn the_cli_is_held_to_the_same_rules() {
-    let shop = Shop::open("cli_rules").await;
+async fn the_cli_is_held_to_the_same_rules(kind: StoreKind) {
+    let shop = Shop::open(kind, "cli_rules").await;
     let add = ["pet", "add", "--name", "doggie"];
 
     // No key, or the wrong one.

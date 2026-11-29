@@ -52,8 +52,8 @@ jobs:
           key: ${{ matrix.toolchain }}
       - run: cargo test --workspace --all-features
 
-  # The petstore example's tests against a real PostgreSQL. The other jobs
-  # build it, and report those tests as ignored.
+  # The petstore example's tests against a real PostgreSQL (and SQLite). The
+  # other jobs run its SQLite tests and report PostgreSQL's as ignored.
   postgres:
     runs-on: ubuntu-latest
     services:

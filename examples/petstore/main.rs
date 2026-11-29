@@ -1,12 +1,13 @@
 //! The [Swagger Petstore](https://petstore3.swagger.io/) on ash-domain and
-//! PostgreSQL, with a transactional outbox, served over HTTP or driven from
-//! the command line.
+//! PostgreSQL or SQLite, with a transactional outbox, served over HTTP or
+//! driven from the command line.
 //!
 //! ```sh
 //! docker compose -f examples/petstore/compose.yaml up -d --wait
 //! cargo run --example petstore                       # the HTTP API
 //! cargo run --example petstore -- store inventory    # one command
 //! cargo run --example petstore -- --help
+//! PETSTORE_STORE=sqlite cargo run --example petstore   # no database server
 //! ```
 //!
 //! `README.md` next to this file has more to try. The pieces:
@@ -14,12 +15,11 @@
 //! | file | what is in it |
 //! |------|---------------|
 //! | `domain.rs` | resources, validations, password hashing, policies |
-//! | `db.rs` | a PostgreSQL `DataLayer` and transactional `Store` |
+//! | `db/` | a SQL `DataLayer` and transactional `Store` for both databases |
 //! | `outbox.rs` | the `EventStager` that writes the `events` table |
 //! | `ops.rs` | the 19 operations, shared by both interfaces |
 //! | `api.rs` | the HTTP interface |
 //! | `cli.rs` | the command-line interface |
-//! | `schema.sql` | the tables |
 
 mod api;
 mod cli;
@@ -74,11 +74,11 @@ fn with_causes(error: &dyn std::error::Error) -> String {
 }
 
 async fn start(cli: Cli) -> Result<()> {
-    let store = db::PgStore::connect(&cli.database_url, db::TABLES, None).await?;
+    let store = db::Db::connect(cli.store, cli.database_url.as_deref()).await?;
     store.migrate().await?;
     // The demo key the Swagger Petstore documents. Set your own.
     let app = ops::App::new(store, &env("PETSTORE_API_KEY", "special-key"));
-    let pool = app.store.pool().clone();
+    let store = app.store.clone();
 
     let result = match cli.command {
         None => serve(app, None).await,
@@ -90,7 +90,7 @@ async fn start(cli: Cli) -> Result<()> {
                 .map(|output| println!("{output}"))
         }
     };
-    pool.close().await;
+    store.close().await;
     result
 }
 
@@ -99,7 +99,8 @@ async fn serve(app: ops::App, address: Option<String>) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&address)
         .await
         .map_err(|e| Error::data_layer(format!("cannot listen on {address}: {e}")))?;
-    println!("petstore listening on http://{address}/api/v3");
+    let store = app.store.kind().name();
+    println!("petstore ({store}) listening on http://{address}/api/v3");
     axum::serve(listener, api::router(app))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

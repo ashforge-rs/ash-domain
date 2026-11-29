@@ -309,7 +309,7 @@ assert!(report.is_conformant(), "{report}");
 - [`ARCHITECTURE.md`](ARCHITECTURE.md): how the pipeline runs, the layer
   contracts, and why the defaults are what they are.
 - [`examples/`](examples): the todo app (`todo`), a SQLite layer (`todo_sqlite`),
-  an HTTP service and command line on PostgreSQL with an outbox
+  an HTTP service and command line on PostgreSQL or SQLite with an outbox
   ([`petstore`](examples/petstore)),
   and the testing sandbox (`sandbox_side_effect`, `sandbox_outbox`).
 - **Optional features:**

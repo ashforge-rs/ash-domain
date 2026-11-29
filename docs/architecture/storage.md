@@ -48,8 +48,8 @@ different rows.
 - **A SQL layer** translates the filter into a `WHERE` clause with bound
   parameters. [`examples/todo_sqlite.rs`](../../examples/todo_sqlite.rs) is a
   complete one, tested with the conformance kit below.
-  [`examples/petstore/db.rs`](../../examples/petstore/db.rs) is a PostgreSQL
-  one with transactions.
+  [`examples/petstore/db`](../../examples/petstore/db) is one for PostgreSQL
+  and SQLite, with transactions.
 - **A store with no query language** checks each row with
   `Filter::matches(&row)`. That is all the in-memory layer does.
 
@@ -114,7 +114,7 @@ event per row, in one transaction.
 The core provides only the transaction and the event. The outbox table, the
 relay and retries are yours. See [`examples/sandbox_outbox.rs`](../../examples/sandbox_outbox.rs),
 and [`examples/petstore`](../../examples/petstore) for an `events` table in
-PostgreSQL.
+PostgreSQL or SQLite.
 
 ## Optimistic concurrency
 

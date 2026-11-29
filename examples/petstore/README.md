@@ -1,24 +1,38 @@
 # Petstore
 
-The [Swagger Petstore](https://petstore3.swagger.io/) on ash-domain and
-PostgreSQL, over HTTP or from the command line. Every change writes an event to
-an `events` table **in the same transaction** as the change.
+The [Swagger Petstore](https://petstore3.swagger.io/) on ash-domain, on
+PostgreSQL or SQLite, over HTTP or from the command line. Every change writes an
+event to an `events` table **in the same transaction** as the change.
 
 ## Run it
+
+With PostgreSQL (the default):
 
 ```sh
 docker compose -f examples/petstore/compose.yaml up -d --wait
 cargo run --example petstore
 ```
 
+With SQLite, which needs no server:
+
+```sh
+PETSTORE_STORE=sqlite cargo run --example petstore
+```
+
 | Variable | Default |
 |---|---|
-| `DATABASE_URL` | `postgres://postgres:petstore@localhost:55432/petstore` |
+| `PETSTORE_STORE` | `postgres`, or `sqlite` |
+| `DATABASE_URL` | `postgres://postgres:petstore@localhost:55432/petstore`, or `sqlite:petstore.db` |
 | `PETSTORE_ADDR` | `127.0.0.1:8080` |
 | `PETSTORE_API_KEY` | `special-key` |
 
-The tables are created at startup ([`schema.sql`](schema.sql)). To start over:
-`docker compose -f examples/petstore/compose.yaml down`.
+`--store` and `--database-url` do the same as the first two. `DATABASE_URL` must
+match the store (`postgres:…` or `sqlite:…`), so unset one left over from the
+other.
+
+The tables are created at startup. To start over:
+`docker compose -f examples/petstore/compose.yaml down`, or delete
+`petstore.db`. The two databases don't share data.
 
 ## Try it
 
@@ -47,6 +61,7 @@ The same 19 operations, run against the database directly; no server needed.
 
 ```sh
 petstore() { cargo run -q --example petstore -- "$@"; }
+export PETSTORE_STORE=sqlite   # leave out for PostgreSQL
 
 petstore --api-key special-key pet add --id 20 --name rex \
   --category Dogs --photo-url https://example.com/rex.png --tag friendly
@@ -94,12 +109,19 @@ printf %s s3cret | petstore user login bo
 
 ## Look at the events
 
-After either of the above:
+After either of the above, on PostgreSQL:
 
 ```sh
 docker compose -f examples/petstore/compose.yaml exec postgres \
   psql -U postgres petstore \
   -c 'SELECT id, resource, resource_id, action, actor, payload FROM events ORDER BY id'
+```
+
+On SQLite, with the `sqlite3` shell:
+
+```sh
+sqlite3 petstore.db \
+  'SELECT id, resource, resource_id, action, actor, payload FROM events ORDER BY id'
 ```
 
 Each write above is one row: from the HTTP requests, the pet, the order, the
@@ -129,16 +151,35 @@ If the insert into `events` fails, the change is rolled back.
 Password hashes are removed from payloads, and images appear only as a size.
 
 **Not included:** a relay that publishes these rows. A relay would read them in
-`id` order, publish each, and mark or delete it. Note that identity values are
-assigned at insert, not at commit, so a relay must not assume that every row
-below the highest `id` it has seen is already visible.
+`id` order, publish each, and mark or delete it. On PostgreSQL, identity values
+are assigned at insert, not at commit, so a relay must not assume that every row
+below the highest `id` it has seen is already visible. SQLite has one writer at a
+time, so there `id` order is commit order.
+
+## Two stores, one application
+
+The domain, the operations and both interfaces don't know which database is
+running. [`db/`](db) holds one SQL `DataLayer` for both:
+
+| File | What is in it |
+|---|---|
+| [`db/sql.rs`](db/sql.rs) | the tables; filters, sorting and paging as SQL |
+| [`db/layer.rs`](db/layer.rs) | the `DataLayer`, transactions, and two typed queries (inventory, find by tags) |
+| [`db/postgres.rs`](db/postgres.rs), [`db/sqlite.rs`](db/sqlite.rs) | what differs: placeholders, conversions, JSON functions, how a transaction begins |
+| [`db/postgres.sql`](db/postgres.sql), [`db/sqlite.sql`](db/sqlite.sql) | the schemas |
+| [`db/mod.rs`](db/mod.rs) | `Db`, the store chosen at startup |
+
+The stores behave the same, and the same tests run on both. What is stored
+differs: SQLite keeps JSON and dates as text, and `events.occurred_at` as
+milliseconds since the Unix epoch. `shipDate` is converted to UTC by the domain,
+not the database, so both accept the same input and return the same text.
 
 ## Where things are
 
 | File | What is in it |
 |---|---|
-| [`domain.rs`](domain.rs) | resources, validations, password hashing, policies, the `login` action |
-| [`db.rs`](db.rs) | the PostgreSQL `DataLayer`, its transactional `Store`, and two typed queries (inventory, find by tags) |
+| [`domain.rs`](domain.rs) | resources, validations, dates, password hashing, policies, the `login` action |
+| [`db/`](db) | the two stores (above) |
 | [`outbox.rs`](outbox.rs) | the `EventStager` |
 | [`ops.rs`](ops.rs) | the 19 operations, shared by both interfaces |
 | [`api.rs`](api.rs) | the HTTP handlers |
@@ -173,11 +214,14 @@ anyone can read user profiles.
 
 ## Tests
 
-Each test works in a PostgreSQL schema of its own.
+Every database test runs on both stores, each in a database of its own (a SQLite
+file in the temporary directory, or a PostgreSQL schema).
 
 ```sh
+cargo test --example petstore                         # SQLite
 docker compose -f examples/petstore/compose.yaml up -d --wait
-cargo test --example petstore -- --include-ignored
+cargo test --example petstore -- --include-ignored    # and PostgreSQL
 ```
 
-A plain `cargo test` reports them as ignored and needs no database.
+A plain `cargo test` runs the SQLite ones and reports PostgreSQL's as ignored,
+so it needs no database server.

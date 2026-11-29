@@ -14,6 +14,7 @@ use ash_domain::{Error, Result};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
+use crate::db::StoreKind;
 use crate::domain::{Category, OrderStatus, PetStatus, Tag};
 use crate::ops::{App, Ctx, MAX_IMAGE_BYTES, OrderBody, PetInput, UserInput};
 
@@ -21,15 +22,18 @@ use crate::ops::{App, Ctx, MAX_IMAGE_BYTES, OrderBody, PetInput, UserInput};
 #[derive(Parser)]
 #[command(name = "petstore")]
 pub struct Cli {
-    /// PostgreSQL connection string.
+    /// The database to use: postgres or sqlite.
     #[arg(
         long,
         global = true,
-        env = "DATABASE_URL",
-        default_value = crate::DATABASE_URL,
-        hide_env_values = true
+        env = "PETSTORE_STORE",
+        default_value = "postgres"
     )]
-    pub database_url: String,
+    pub store: StoreKind,
+
+    /// Its URL [default: the compose.yaml PostgreSQL, or sqlite:petstore.db]
+    #[arg(long, global = true, env = "DATABASE_URL", hide_env_values = true)]
+    pub database_url: Option<String>,
 
     /// Makes you staff, like the HTTP `api_key` header.
     #[arg(long, global = true, value_name = "KEY")]
@@ -446,6 +450,13 @@ mod tests {
         assert_eq!(labelled("Dogs").unwrap(), label(None, "Dogs"));
         assert_eq!(labelled("7:Dogs").unwrap(), label(Some(7), "Dogs"));
         assert_eq!(labelled("size:large").unwrap(), label(None, "size:large"));
+    }
+
+    #[test]
+    fn the_store_can_be_chosen_by_flag() {
+        let args = ["petstore", "--store", "sqlite", "store", "inventory"];
+        assert_eq!(Cli::try_parse_from(args).unwrap().store, StoreKind::Sqlite);
+        assert!(Cli::try_parse_from(["petstore", "--store", "mysql"]).is_err());
     }
 
     #[test]

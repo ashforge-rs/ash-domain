@@ -14,6 +14,10 @@ use ash_domain::{
     PolicyRequest, PolicySet, Query, Resource, Result, ScopedPolicy, Value, ValueEnum,
 };
 use serde::{Deserialize, Serialize};
+use time::format_description::BorrowedFormatItem;
+use time::format_description::well_known::Rfc3339;
+use time::macros::format_description;
+use time::{OffsetDateTime, UtcOffset};
 
 use crate::outbox::Outbox;
 
@@ -92,14 +96,14 @@ pub struct PetImage {
 
 #[derive(Resource, Default, Debug)]
 #[resource(name = "order")]
-#[action(create, name = "create", validate = valid_order)]
+#[action(create, name = "create", change = utc_ship_date, validate = valid_order)]
 pub struct Order {
     #[attribute(primary_key)]
     pub id: i64,
     pub pet_id: i64,
     #[attribute(default = 1)]
     pub quantity: i64,
-    /// RFC 3339.
+    /// RFC 3339, kept in UTC.
     pub ship_date: Option<String>,
     #[attribute(enumerate, default = "placed")]
     pub status: OrderStatus,
@@ -177,6 +181,28 @@ async fn valid_order(cs: &Changeset) -> Result<()> {
 async fn valid_user(cs: &Changeset) -> Result<()> {
     require_text(cs, "username")?;
     require_text(cs, "password")
+}
+
+/// The one form a `shipDate` is stored and returned in.
+const SHIP_DATE: &[BorrowedFormatItem<'_>] =
+    format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:6]Z");
+
+/// Rewrite `shipDate` in UTC with microseconds. Every store then accepts the
+/// same dates and returns the same text, and the text sorts by time.
+#[ash_domain::change]
+async fn utc_ship_date(cs: &mut Changeset) -> Result<()> {
+    let Some(text) = cs.data.get("ship_date").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let utc = OffsetDateTime::parse(text, &Rfc3339)
+        .ok()
+        .and_then(|date| date.checked_to_offset(UtcOffset::UTC))
+        .and_then(|date| date.format(SHIP_DATE).ok())
+        .ok_or_else(|| {
+            Error::invalid_field("ship_date", "`shipDate` must be an RFC 3339 date-time")
+        })?;
+    cs.set_attribute("ship_date", utc);
+    Ok(())
 }
 
 /// Replace a new password with its hash before anything else sees it. A blank

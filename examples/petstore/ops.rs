@@ -9,7 +9,7 @@ use ash_domain::value::{Record, Value};
 use ash_domain::{ActionInput, Context, Domain, Error, Filter, IntoRecord, Result, record};
 use serde::{Deserialize, Serialize};
 
-use crate::db::{Inventory, PetsByTags, PgStore};
+use crate::db::{Db, Inventory, PetsByTags};
 use crate::domain::{
     self, Category, Order, OrderStatus, Pet, PetImage, PetStatus, Photo, Tag, User,
 };
@@ -18,18 +18,18 @@ use crate::domain::{
 pub const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 
 /// One request, or one command: who is asking, and the store.
-pub type Ctx = Context<PgStore>;
+pub type Ctx = Context<Db>;
 
 #[derive(Clone)]
 pub struct App {
     pub domain: Arc<Domain>,
-    pub store: PgStore,
+    pub store: Db,
     /// A caller who presents this key is `staff`.
     api_key: Arc<str>,
 }
 
 impl App {
-    pub fn new(store: PgStore, api_key: &str) -> Self {
+    pub fn new(store: Db, api_key: &str) -> Self {
         Self {
             domain: Arc::new(domain::build()),
             store,
