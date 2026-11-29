@@ -121,10 +121,11 @@ async-trait = "0.1"
 # The `todo_sqlite` and `petstore` examples implement the `DataLayer` trait over
 # real databases. The SQLite driver is bundled, no system libsqlite3 needed.
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "macros"] }
-# The `petstore` example: its HTTP server, password hashing, and (in its tests)
-# calling the router without a socket.
+# The `petstore` example: its HTTP server, command line, password hashing, and
+# (in its tests) calling the router without a socket.
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 argon2 = "0.5"
+clap = { version = "4", features = ["derive", "env"] }
 tower = { version = "0.5", features = ["util"] }
 criterion = { version = "0.5", features = ["async_tokio"] }
 

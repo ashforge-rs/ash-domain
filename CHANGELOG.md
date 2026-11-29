@@ -69,7 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`cargo test --example todo_sqlite`), and CI runs them.
 - New `petstore`: the Swagger Petstore's 19 operations over HTTP on PostgreSQL,
   with a transactional `Store`, an outbox that writes an `events` table, typed
-  queries, policies and password hashing. CI tests it against PostgreSQL.
+  queries, policies and password hashing. The same operations are available as
+  a command line. CI tests it against PostgreSQL.
 
 ### Tooling
 

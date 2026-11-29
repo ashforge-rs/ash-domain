@@ -3,6 +3,10 @@
 -- Text columns use the "C" collation so the database orders strings byte by
 -- byte, the way the domain does.
 
+-- One at a time: two processes creating the same table at once can fail. The
+-- statements of this script run as one transaction, which holds the lock.
+SELECT pg_advisory_xact_lock(7238001);
+
 CREATE TABLE IF NOT EXISTS pet (
     id         BIGINT PRIMARY KEY,
     name       TEXT COLLATE "C" NOT NULL,

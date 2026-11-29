@@ -8,20 +8,20 @@
 //! `DATABASE_URL` points them elsewhere. Without `--include-ignored` they are
 //! reported as ignored, so a plain `cargo test` needs no database.
 
-use std::sync::Arc;
-
 use ash_domain::datalayer::conformance::Conformance;
-use ash_domain::{Context, record};
+use ash_domain::{Context, Error, record};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use clap::Parser;
 use serde_json::{Value as Json, json};
 use sqlx::Row;
 use tower::ServiceExt;
 
+use crate::cli::{self, Cli, Command};
 use crate::db::{Kind, PgStore, TABLES, Table};
 use crate::domain::{self, Order, User};
-use crate::{DATABASE_URL, api, env};
+use crate::{DATABASE_URL, api, env, ops};
 
 const KEY: &str = "test-key";
 
@@ -43,6 +43,7 @@ async fn connect(name: &str, tables: &'static [Table]) -> PgStore {
 
 struct Shop {
     router: Router,
+    app: ops::App,
     store: PgStore,
 }
 
@@ -50,12 +51,9 @@ impl Shop {
     async fn open(name: &str) -> Self {
         let store = connect(name, TABLES).await;
         store.migrate().await.unwrap();
-        let router = api::router(api::App {
-            domain: Arc::new(domain::build()),
-            store: store.clone(),
-            api_key: KEY.into(),
-        });
-        Self { router, store }
+        let app = ops::App::new(store.clone(), KEY);
+        let router = api::router(app.clone());
+        Self { router, app, store }
     }
 
     async fn send(
@@ -98,6 +96,17 @@ impl Shop {
         let (status, json) = self.send(method, path, Some(KEY), body).await;
         assert_eq!(status, StatusCode::OK, "{method} {path}: {json}");
         json
+    }
+
+    /// Run a command line as the binary would, with `stdin` piped to it.
+    async fn cli(&self, args: &[&str], stdin: &str) -> ash_domain::Result<String> {
+        let cli = Cli::try_parse_from(std::iter::once(&"petstore").chain(args))
+            .unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        let Some(Command::Run(operation)) = cli.command else {
+            panic!("{args:?} is not a one-off command");
+        };
+        let ctx = self.app.context(cli.api_key.as_deref());
+        cli::run(&self.app, ctx, operation, &mut stdin.as_bytes()).await
     }
 
     /// The outbox, oldest first, as `(resource, action, payload)`.
@@ -443,4 +452,186 @@ async fn the_pet_and_store_operations() {
     assert_eq!(shop.count("pet_image").await, 0, "images go with the pet");
     let (status, _) = shop.send("GET", "/pet/10", None, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// ── the command line ─────────────────────────────────────────────────────────
+
+/// A command that must succeed and print JSON.
+async fn printed(shop: &Shop, args: &[&str], stdin: &str) -> Json {
+    let output = shop.cli(args, stdin).await.unwrap();
+    serde_json::from_str(&output).unwrap_or_else(|e| panic!("{args:?}: {e}: {output}"))
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_cli_does_what_the_api_does() {
+    let shop = Shop::open("cli").await;
+    let staff = ["--api-key", KEY];
+    let as_staff = |args: &[&'static str]| [&staff[..], args].concat();
+
+    let added = printed(
+        &shop,
+        &as_staff(&[
+            "pet",
+            "add",
+            "--id",
+            "10",
+            "--name",
+            "doggie",
+            "--category",
+            "1:Dogs",
+            "--photo-url",
+            "https://example.com/doggie.png",
+            "--tag",
+            "1:friendly",
+        ]),
+        "",
+    )
+    .await;
+    // The same pet, in the same shape, as the API would add and return it.
+    assert_eq!(added, doggie(10));
+    assert_eq!(shop.ok("GET", "/pet/10", None).await, added);
+
+    let set = printed(
+        &shop,
+        &as_staff(&["pet", "set", "10", "--status", "sold"]),
+        "",
+    )
+    .await;
+    assert_eq!(set["status"], "sold");
+    assert_eq!(set["name"], "doggie");
+    let found = printed(&shop, &["pet", "find-by-status", "sold"], "").await;
+    assert_eq!(found[0]["id"], 10);
+    let tagged = printed(&shop, &["pet", "find-by-tags", "friendly"], "").await;
+    assert_eq!(tagged[0]["id"], 10);
+    assert_eq!(
+        printed(&shop, &["store", "inventory"], "").await,
+        json!({ "sold": 1 })
+    );
+
+    let replaced = printed(
+        &shop,
+        &as_staff(&["pet", "update", "10", "--name", "rex"]),
+        "",
+    )
+    .await;
+    assert_eq!(replaced["name"], "rex");
+    assert_eq!(replaced["status"], "available", "replaced, not patched");
+    assert!(replaced.get("category").is_none(), "{replaced}");
+
+    let uploaded = shop
+        .cli(&as_staff(&["pet", "upload-image", "10", "-"]), "png")
+        .await
+        .unwrap();
+    assert_eq!(uploaded, "uploaded 3 bytes");
+
+    let order = printed(&shop, &["store", "order", "10", "--id", "1"], "").await;
+    assert_eq!(order["status"], "placed");
+    assert_eq!(
+        printed(&shop, &["store", "get-order", "1"], "").await,
+        order
+    );
+    shop.cli(&as_staff(&["store", "delete-order", "1"]), "")
+        .await
+        .unwrap();
+    shop.cli(&as_staff(&["pet", "delete", "10"]), "")
+        .await
+        .unwrap();
+    let gone = shop.cli(&["pet", "get", "10"], "").await;
+    assert!(matches!(gone, Err(Error::NotFound(_))), "{gone:?}");
+
+    // Every change is in the outbox, just as if it had come over HTTP.
+    let events = shop.events().await;
+    let actions: Vec<_> = events.iter().map(|(r, a, _)| format!("{r}.{a}")).collect();
+    assert_eq!(
+        actions,
+        [
+            "pet.create",
+            "pet.update",
+            "pet.update",
+            "pet_image.create",
+            "order.create",
+            "order.destroy",
+            "pet.destroy",
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_cli_user_commands() {
+    let shop = Shop::open("cli_users").await;
+    let staff = ["--api-key", KEY];
+
+    let create = ["user", "create", "ada", "--password-stdin"];
+    // The newline `echo` adds is not part of the password.
+    let created = printed(&shop, &create, "s3cret\n").await;
+    assert_eq!(created["username"], "ada");
+    assert!(created.get("password").is_none(), "{created}");
+
+    let login = ["user", "login", "ada"];
+    assert_eq!(
+        shop.cli(&login, "s3cret").await.unwrap(),
+        "logged in as ada"
+    );
+    let wrong = shop.cli(&login, "wrong").await;
+    assert!(matches!(wrong, Err(Error::Invalid { .. })), "{wrong:?}");
+
+    let list = r#"[{"username": "bo", "password": "x"}, {"username": "cy", "password": "y"}]"#;
+    let listed = printed(&shop, &["user", "create-with-list", "-"], list).await;
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+
+    let update = [
+        &staff[..],
+        &[
+            "user",
+            "update",
+            "ada",
+            "--new-username",
+            "eve",
+            "--phone",
+            "123",
+        ],
+    ]
+    .concat();
+    assert_eq!(printed(&shop, &update, "").await["phone"], "123");
+    assert_eq!(
+        printed(&shop, &["user", "get", "eve"], "").await["username"],
+        "eve"
+    );
+    shop.cli(&[&staff[..], &["user", "delete", "eve"]].concat(), "")
+        .await
+        .unwrap();
+    assert_eq!(
+        shop.cli(&["user", "logout"], "").await.unwrap(),
+        "logged out"
+    );
+    assert_eq!(shop.count("users").await, 2);
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn the_cli_is_held_to_the_same_rules() {
+    let shop = Shop::open("cli_rules").await;
+    let add = ["pet", "add", "--name", "doggie"];
+
+    // No key, or the wrong one.
+    let denied = shop.cli(&add, "").await;
+    assert!(matches!(denied, Err(Error::Forbidden(_))), "{denied:?}");
+    let denied = shop
+        .cli(&[&["--api-key", "wrong"][..], &add].concat(), "")
+        .await;
+    assert!(matches!(denied, Err(Error::Forbidden(_))), "{denied:?}");
+    // The domain's validations apply.
+    let nameless = shop.cli(&["--api-key", KEY, "pet", "add"], "").await;
+    assert!(
+        matches!(nameless, Err(Error::Invalid { .. })),
+        "{nameless:?}"
+    );
+    let no_password = shop.cli(&["user", "create", "ada"], "").await;
+    assert!(
+        matches!(no_password, Err(Error::Invalid { .. })),
+        "{no_password:?}"
+    );
+    assert_eq!(shop.count("events").await, 0);
 }

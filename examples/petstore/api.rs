@@ -1,12 +1,10 @@
 //! The HTTP surface: the 19 operations of <https://petstore3.swagger.io/>,
-//! served under `/api/v3`. Handlers translate JSON to domain actions and back;
-//! the rules live in [`crate::domain`].
+//! served under `/api/v3`. Handlers only translate between HTTP and
+//! [`crate::ops`].
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use ash_domain::value::{Record, Value};
-use ash_domain::{ActionInput, Context, Domain, Error, Filter, IntoRecord, record};
+use ash_domain::Error;
 use axum::body::Bytes;
 use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::StatusCode;
@@ -16,16 +14,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
-use crate::db::{Inventory, PetsByTags, PgStore};
-use crate::domain::{Category, Order, OrderStatus, Pet, PetImage, PetStatus, Photo, Tag, User};
-
-#[derive(Clone)]
-pub struct App {
-    pub domain: Arc<Domain>,
-    pub store: PgStore,
-    /// Sent as the `api_key` header, it makes the caller `staff`.
-    pub api_key: Arc<str>,
-}
+use crate::domain::PetStatus;
+use crate::ops::{self, App, OrderBody, PetBody, PetInput, UserBody, UserInput};
 
 pub fn router(app: App) -> Router {
     let api = Router::new()
@@ -56,21 +46,15 @@ pub fn router(app: App) -> Router {
 
 // ── the request context and errors ───────────────────────────────────────────
 
-/// One [`Context`] per request, with the actor set from the `api_key` header.
-struct Ctx(Context<PgStore>);
+/// One context per request, with the actor set from the `api_key` header.
+struct Ctx(ops::Ctx);
 
 impl FromRequestParts<App> for Ctx {
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, Self::Rejection> {
-        let mut ctx = Context::new(app.store.clone());
-        // A demo key check; a real service would compare in constant time and
-        // keep keys hashed.
         let key = parts.headers.get("api_key").and_then(|v| v.to_str().ok());
-        if key == Some(&*app.api_key) {
-            ctx = ctx.with_actor(record! { role: "staff" });
-        }
-        Ok(Self(ctx))
+        Ok(Self(app.context(key)))
     }
 }
 
@@ -126,179 +110,6 @@ impl ApiResponse {
     }
 }
 
-fn not_found(what: &str) -> ApiError {
-    ApiError(Error::NotFound(what.to_string()))
-}
-
-// ── JSON shapes ──────────────────────────────────────────────────────────────
-
-/// Put `value` in `record` if the caller sent it.
-fn set(record: &mut Record, name: &str, value: Option<impl Into<Value>>) {
-    if let Some(value) = value {
-        record.insert(name, value.into());
-    }
-}
-
-fn embed(value: impl IntoRecord) -> Result<Value, Error> {
-    Ok(Value::from(value.into_record()?))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PetInput {
-    id: Option<i64>,
-    name: Option<String>,
-    category: Option<Category>,
-    photo_urls: Option<Vec<String>>,
-    #[serde(default)]
-    tags: Vec<Tag>,
-    status: Option<PetStatus>,
-}
-
-impl PetInput {
-    /// Every attribute but the id, absent ones left out.
-    fn attributes(self) -> Result<Record, Error> {
-        let mut record = Record::new();
-        set(&mut record, "name", self.name);
-        if let Some(category) = self.category {
-            record.insert("category", embed(category)?);
-        }
-        if let Some(urls) = self.photo_urls {
-            let photos = urls
-                .into_iter()
-                .map(|url| embed(Photo { url }))
-                .collect::<Result<Vec<_>, _>>()?;
-            record.insert("photo_urls", Value::List(photos));
-        }
-        let tags = self
-            .tags
-            .into_iter()
-            .map(embed)
-            .collect::<Result<Vec<_>, _>>()?;
-        record.insert("tags", Value::List(tags));
-        set(&mut record, "status", self.status);
-        Ok(record)
-    }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PetBody {
-    id: i64,
-    name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    category: Option<Category>,
-    photo_urls: Vec<String>,
-    tags: Vec<Tag>,
-    status: PetStatus,
-}
-
-impl From<Pet> for PetBody {
-    fn from(pet: Pet) -> Self {
-        Self {
-            id: pet.id,
-            name: pet.name,
-            category: pet.category,
-            photo_urls: pet.photo_urls.into_iter().map(|p| p.url).collect(),
-            tags: pet.tags,
-            status: pet.status,
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct OrderBody {
-    id: Option<i64>,
-    pet_id: Option<i64>,
-    quantity: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ship_date: Option<String>,
-    status: Option<OrderStatus>,
-    complete: Option<bool>,
-}
-
-impl From<Order> for OrderBody {
-    fn from(order: Order) -> Self {
-        Self {
-            id: Some(order.id),
-            pet_id: Some(order.pet_id),
-            quantity: Some(order.quantity),
-            ship_date: order.ship_date,
-            status: Some(order.status),
-            complete: Some(order.complete),
-        }
-    }
-}
-
-/// A user as sent by a caller. There is no matching output field for
-/// `password`.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UserInput {
-    id: Option<i64>,
-    username: Option<String>,
-    first_name: Option<String>,
-    last_name: Option<String>,
-    email: Option<String>,
-    password: Option<String>,
-    phone: Option<String>,
-    user_status: Option<i64>,
-}
-
-impl UserInput {
-    /// Every attribute but the id, absent ones left out.
-    fn attributes(self) -> Record {
-        let mut record = Record::new();
-        set(&mut record, "username", self.username);
-        set(&mut record, "first_name", self.first_name);
-        set(&mut record, "last_name", self.last_name);
-        set(&mut record, "email", self.email);
-        set(&mut record, "password", self.password);
-        set(&mut record, "phone", self.phone);
-        set(&mut record, "user_status", self.user_status);
-        record
-    }
-
-    fn new_row(self) -> Record {
-        let id = self.id;
-        let mut record = self.attributes();
-        set(&mut record, "id", id);
-        record
-    }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct UserBody {
-    id: i64,
-    username: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    first_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    email: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    phone: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    user_status: Option<i64>,
-}
-
-impl From<User> for UserBody {
-    fn from(user: User) -> Self {
-        Self {
-            id: user.id,
-            username: user.username,
-            first_name: user.first_name,
-            last_name: user.last_name,
-            email: user.email,
-            phone: user.phone,
-            user_status: user.user_status,
-        }
-    }
-}
-
 // ── pet ──────────────────────────────────────────────────────────────────────
 
 async fn add_pet(
@@ -306,33 +117,15 @@ async fn add_pet(
     Ctx(mut ctx): Ctx,
     Json(input): Json<PetInput>,
 ) -> ApiResult<PetBody> {
-    let id = input.id;
-    let mut row = input.attributes()?;
-    set(&mut row, "id", id);
-    let pet = app.domain.create::<Pet>(&mut ctx, row).await?;
-    Ok(Json(pet.into()))
+    Ok(Json(app.add_pet(&mut ctx, input).await?))
 }
 
-/// `PUT` replaces the pet: what the caller leaves out is cleared.
 async fn update_pet(
     State(app): State<App>,
     Ctx(mut ctx): Ctx,
     Json(input): Json<PetInput>,
 ) -> ApiResult<PetBody> {
-    let id = input
-        .id
-        .ok_or_else(|| Error::invalid_field("id", "`id` is required"))?;
-    let mut changes = input.attributes()?;
-    for name in ["name", "category", "photo_urls"] {
-        if changes.get(name).is_none() {
-            changes.insert(name, Value::Null);
-        }
-    }
-    if changes.get("status").is_none() {
-        changes.insert("status", PetStatus::default());
-    }
-    let pet = app.domain.update::<Pet>(&mut ctx, id, changes).await?;
-    Ok(Json(pet.into()))
+    Ok(Json(app.update_pet(&mut ctx, input).await?))
 }
 
 #[derive(Deserialize)]
@@ -345,14 +138,7 @@ async fn find_by_status(
     Ctx(ctx): Ctx,
     Query(param): Query<StatusParam>,
 ) -> ApiResult<Vec<PetBody>> {
-    let pets = app
-        .domain
-        .read::<Pet>(&ctx)
-        .filter(Filter::eq("status", param.status))
-        .sort_asc("id")
-        .limit(1000)
-        .await?;
-    Ok(Json(pets.into_iter().map(Into::into).collect()))
+    Ok(Json(app.find_by_status(&ctx, param.status).await?))
 }
 
 /// Accepts `?tags=a&tags=b` and `?tags=a,b`.
@@ -362,28 +148,14 @@ async fn find_by_tags(
     Query(params): Query<Vec<(String, String)>>,
 ) -> ApiResult<Vec<PetBody>> {
     let tags: Vec<String> = params
-        .iter()
-        .filter(|(name, _)| name == "tags")
-        .flat_map(|(_, value)| value.split(','))
-        .map(str::to_string)
+        .into_iter()
+        .filter_map(|(name, value)| (name == "tags").then_some(value))
         .collect();
-    if tags.is_empty() {
-        return Err(Error::invalid_field("tags", "`tags` is required").into());
-    }
-    let pets = app.domain.query(&ctx, PetsByTags(tags)).await?;
-    Ok(Json(pets.into_iter().map(Into::into).collect()))
-}
-
-async fn find_pet(app: &App, ctx: &Context<PgStore>, id: i64) -> Result<Pet, ApiError> {
-    app.domain
-        .read::<Pet>(ctx)
-        .get(id)
-        .await?
-        .ok_or_else(|| not_found("pet not found"))
+    Ok(Json(app.find_by_tags(&ctx, &tags).await?))
 }
 
 async fn get_pet(State(app): State<App>, Ctx(ctx): Ctx, Path(id): Path<i64>) -> ApiResult<PetBody> {
-    Ok(Json(find_pet(&app, &ctx, id).await?.into()))
+    Ok(Json(app.get_pet(&ctx, id).await?))
 }
 
 #[derive(Deserialize)]
@@ -398,11 +170,10 @@ async fn update_pet_with_form(
     Path(id): Path<i64>,
     Query(form): Query<PetForm>,
 ) -> ApiResult<PetBody> {
-    let mut changes = Record::new();
-    set(&mut changes, "name", form.name);
-    set(&mut changes, "status", form.status);
-    let pet = app.domain.update::<Pet>(&mut ctx, id, changes).await?;
-    Ok(Json(pet.into()))
+    let pet = app
+        .update_pet_with_form(&mut ctx, id, form.name, form.status)
+        .await?;
+    Ok(Json(pet))
 }
 
 async fn delete_pet(
@@ -410,7 +181,7 @@ async fn delete_pet(
     Ctx(mut ctx): Ctx,
     Path(id): Path<i64>,
 ) -> ApiResult<ApiResponse> {
-    app.domain.destroy::<Pet>(&mut ctx, id).await?;
+    app.delete_pet(&mut ctx, id).await?;
     Ok(ApiResponse::ok("pet deleted"))
 }
 
@@ -427,27 +198,16 @@ async fn upload_image(
     Query(param): Query<ImageParam>,
     content: Bytes,
 ) -> ApiResult<ApiResponse> {
-    find_pet(&app, &ctx, pet_id).await?;
-    if content.is_empty() {
-        return Err(Error::invalid("no file was uploaded").into());
-    }
-    let size = content.len();
-    let row = record! {
-        pet_id: pet_id,
-        metadata: param.additional_metadata,
-        content: content,
-    };
-    app.domain.create::<PetImage>(&mut ctx, row).await?;
+    let size = app
+        .upload_image(&mut ctx, pet_id, param.additional_metadata, content.into())
+        .await?;
     Ok(ApiResponse::ok(format!("uploaded {size} bytes")))
 }
 
 // ── store ────────────────────────────────────────────────────────────────────
 
 async fn inventory(State(app): State<App>, Ctx(ctx): Ctx) -> ApiResult<BTreeMap<String, i64>> {
-    let counts = app.domain.query(&ctx, Inventory).await?;
-    Ok(Json(
-        counts.into_iter().map(|c| (c.status, c.count)).collect(),
-    ))
+    Ok(Json(app.inventory(&ctx).await?))
 }
 
 async fn place_order(
@@ -455,15 +215,7 @@ async fn place_order(
     Ctx(mut ctx): Ctx,
     Json(input): Json<OrderBody>,
 ) -> ApiResult<OrderBody> {
-    let mut row = Record::new();
-    set(&mut row, "id", input.id);
-    set(&mut row, "pet_id", input.pet_id);
-    set(&mut row, "quantity", input.quantity);
-    set(&mut row, "ship_date", input.ship_date);
-    set(&mut row, "status", input.status);
-    set(&mut row, "complete", input.complete);
-    let order = app.domain.create::<Order>(&mut ctx, row).await?;
-    Ok(Json(order.into()))
+    Ok(Json(app.place_order(&mut ctx, input).await?))
 }
 
 async fn get_order(
@@ -471,13 +223,7 @@ async fn get_order(
     Ctx(ctx): Ctx,
     Path(id): Path<i64>,
 ) -> ApiResult<OrderBody> {
-    let order = app
-        .domain
-        .read::<Order>(&ctx)
-        .get(id)
-        .await?
-        .ok_or_else(|| not_found("order not found"))?;
-    Ok(Json(order.into()))
+    Ok(Json(app.get_order(&ctx, id).await?))
 }
 
 async fn delete_order(
@@ -485,7 +231,7 @@ async fn delete_order(
     Ctx(mut ctx): Ctx,
     Path(id): Path<i64>,
 ) -> ApiResult<ApiResponse> {
-    app.domain.destroy::<Order>(&mut ctx, id).await?;
+    app.delete_order(&mut ctx, id).await?;
     Ok(ApiResponse::ok("order deleted"))
 }
 
@@ -496,19 +242,15 @@ async fn create_user(
     Ctx(mut ctx): Ctx,
     Json(input): Json<UserInput>,
 ) -> ApiResult<UserBody> {
-    let user = app.domain.create::<User>(&mut ctx, input.new_row()).await?;
-    Ok(Json(user.into()))
+    Ok(Json(app.create_user(&mut ctx, input).await?))
 }
 
-/// One transaction: every user and every event, or none.
 async fn create_users(
     State(app): State<App>,
     Ctx(mut ctx): Ctx,
     Json(input): Json<Vec<UserInput>>,
 ) -> ApiResult<Vec<UserBody>> {
-    let rows: Vec<Record> = input.into_iter().map(UserInput::new_row).collect();
-    let users = app.domain.create_many::<User>(&mut ctx, rows).await?;
-    Ok(Json(users.into_iter().map(Into::into).collect()))
+    Ok(Json(app.create_users(&mut ctx, input).await?))
 }
 
 #[derive(Deserialize)]
@@ -524,19 +266,10 @@ async fn login(
     Ctx(mut ctx): Ctx,
     Query(credentials): Query<Credentials>,
 ) -> ApiResult<String> {
-    let input = record! {
-        username: credentials.username,
-        password: credentials.password,
-    };
     let username = app
-        .domain
-        .run::<User>(&mut ctx, "login", ActionInput::create(input))
-        .await?
-        .into_value()?;
-    Ok(Json(format!(
-        "logged in as {}",
-        username.as_str().unwrap_or_default()
-    )))
+        .login(&mut ctx, &credentials.username, &credentials.password)
+        .await?;
+    Ok(Json(format!("logged in as {username}")))
 }
 
 /// There are no sessions, so there is nothing to end.
@@ -544,23 +277,12 @@ async fn logout() -> Json<ApiResponse> {
     ApiResponse::ok("logged out")
 }
 
-async fn find_user(app: &App, ctx: &Context<PgStore>, username: &str) -> Result<User, ApiError> {
-    app.domain
-        .read::<User>(ctx)
-        .filter(Filter::eq("username", username))
-        .limit(1)
-        .await?
-        .into_iter()
-        .next()
-        .ok_or_else(|| not_found("user not found"))
-}
-
 async fn get_user(
     State(app): State<App>,
     Ctx(ctx): Ctx,
     Path(username): Path<String>,
 ) -> ApiResult<UserBody> {
-    Ok(Json(find_user(&app, &ctx, &username).await?.into()))
+    Ok(Json(app.get_user(&ctx, &username).await?))
 }
 
 async fn update_user(
@@ -569,12 +291,7 @@ async fn update_user(
     Path(username): Path<String>,
     Json(input): Json<UserInput>,
 ) -> ApiResult<UserBody> {
-    let id = find_user(&app, &ctx, &username).await?.id;
-    let user = app
-        .domain
-        .update::<User>(&mut ctx, id, input.attributes())
-        .await?;
-    Ok(Json(user.into()))
+    Ok(Json(app.update_user(&mut ctx, &username, input).await?))
 }
 
 async fn delete_user(
@@ -582,7 +299,6 @@ async fn delete_user(
     Ctx(mut ctx): Ctx,
     Path(username): Path<String>,
 ) -> ApiResult<ApiResponse> {
-    let id = find_user(&app, &ctx, &username).await?.id;
-    app.domain.destroy::<User>(&mut ctx, id).await?;
+    app.delete_user(&mut ctx, &username).await?;
     Ok(ApiResponse::ok("user deleted"))
 }

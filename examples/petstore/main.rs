@@ -1,31 +1,41 @@
 //! The [Swagger Petstore](https://petstore3.swagger.io/) on ash-domain and
-//! PostgreSQL, with a transactional outbox.
+//! PostgreSQL, with a transactional outbox, served over HTTP or driven from
+//! the command line.
 //!
 //! ```sh
 //! docker compose -f examples/petstore/compose.yaml up -d --wait
-//! cargo run --example petstore
+//! cargo run --example petstore                       # the HTTP API
+//! cargo run --example petstore -- store inventory    # one command
+//! cargo run --example petstore -- --help
 //! ```
 //!
-//! `README.md` next to this file has requests to try. The pieces:
+//! `README.md` next to this file has more to try. The pieces:
 //!
 //! | file | what is in it |
 //! |------|---------------|
 //! | `domain.rs` | resources, validations, password hashing, policies |
 //! | `db.rs` | a PostgreSQL `DataLayer` and transactional `Store` |
 //! | `outbox.rs` | the `EventStager` that writes the `events` table |
-//! | `api.rs` | the 19 HTTP operations |
+//! | `ops.rs` | the 19 operations, shared by both interfaces |
+//! | `api.rs` | the HTTP interface |
+//! | `cli.rs` | the command-line interface |
 //! | `schema.sql` | the tables |
 
 mod api;
+mod cli;
 mod db;
 mod domain;
+mod ops;
 mod outbox;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
+use std::process::ExitCode;
 
 use ash_domain::{Error, Result};
+use clap::Parser;
+
+use cli::{Cli, Command};
 
 /// Matches `compose.yaml`.
 const DATABASE_URL: &str = "postgres://postgres:petstore@localhost:55432/petstore";
@@ -35,31 +45,65 @@ fn env(name: &str, default: &str) -> String {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    let url = env("DATABASE_URL", DATABASE_URL);
-    let address = env("PETSTORE_ADDR", "127.0.0.1:8080");
-    // The demo key the Swagger Petstore documents. Set your own.
-    let api_key = env("PETSTORE_API_KEY", "special-key");
+async fn main() -> ExitCode {
+    // Usage errors exit here, with status 2.
+    match start(Cli::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {}", with_causes(&e));
+            ExitCode::FAILURE
+        }
+    }
+}
 
-    let store = db::PgStore::connect(&url, db::TABLES, None).await?;
+/// The error and what caused it: "data layer error: postgres" alone doesn't say
+/// whether the password was wrong or the server is down. Only the command line
+/// prints causes; the HTTP API hides them from its callers.
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut cause = error.source();
+    while let Some(next) = cause {
+        let text = next.to_string();
+        // Some errors already include their cause in their own message.
+        if !message.ends_with(&text) {
+            message.push_str(&format!(": {text}"));
+        }
+        cause = next.source();
+    }
+    message
+}
+
+async fn start(cli: Cli) -> Result<()> {
+    let store = db::PgStore::connect(&cli.database_url, db::TABLES, None).await?;
     store.migrate().await?;
-    let app = api::App {
-        domain: Arc::new(domain::build()),
-        store,
-        api_key: api_key.into(),
-    };
+    // The demo key the Swagger Petstore documents. Set your own.
+    let app = ops::App::new(store, &env("PETSTORE_API_KEY", "special-key"));
+    let pool = app.store.pool().clone();
 
+    let result = match cli.command {
+        None => serve(app, None).await,
+        Some(Command::Serve { address }) => serve(app, address).await,
+        Some(Command::Run(operation)) => {
+            let ctx = app.context(cli.api_key.as_deref());
+            cli::run(&app, ctx, operation, &mut std::io::stdin())
+                .await
+                .map(|output| println!("{output}"))
+        }
+    };
+    pool.close().await;
+    result
+}
+
+async fn serve(app: ops::App, address: Option<String>) -> Result<()> {
+    let address = address.unwrap_or_else(|| env("PETSTORE_ADDR", "127.0.0.1:8080"));
     let listener = tokio::net::TcpListener::bind(&address)
         .await
         .map_err(|e| Error::data_layer(format!("cannot listen on {address}: {e}")))?;
     println!("petstore listening on http://{address}/api/v3");
-    let pool = app.store.pool().clone();
     axum::serve(listener, api::router(app))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await
-        .map_err(|e| Error::data_layer(format!("server failed: {e}")))?;
-    pool.close().await;
-    Ok(())
+        .map_err(|e| Error::data_layer(format!("server failed: {e}")))
 }

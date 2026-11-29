@@ -1,8 +1,8 @@
 # Petstore
 
 The [Swagger Petstore](https://petstore3.swagger.io/) on ash-domain and
-PostgreSQL. Every change writes an event to an `events` table **in the same
-transaction** as the change.
+PostgreSQL, over HTTP or from the command line. Every change writes an event to
+an `events` table **in the same transaction** as the change.
 
 ## Run it
 
@@ -41,7 +41,60 @@ curl -s $API/user -H 'content-type: application/json' \
 curl -s "$API/user/login?username=ada&password=s3cret"
 ```
 
-Then look at the outbox:
+## Command line
+
+The same 19 operations, run against the database directly; no server needed.
+
+```sh
+petstore() { cargo run -q --example petstore -- "$@"; }
+
+petstore --api-key special-key pet add --id 20 --name rex \
+  --category Dogs --photo-url https://example.com/rex.png --tag friendly
+petstore pet find-by-status available
+petstore pet find-by-tags friendly
+
+petstore store order 20 --quantity 2
+petstore store inventory
+
+petstore --api-key special-key pet set 20 --status sold
+
+printf %s s3cret | petstore user create bo --password-stdin
+printf %s s3cret | petstore user login bo
+```
+
+| HTTP | Command |
+|---|---|
+| `POST /pet` | `pet add` |
+| `PUT /pet` | `pet update ID` |
+| `POST /pet/{id}` | `pet set ID` |
+| `GET /pet/findByStatus` | `pet find-by-status STATUS` |
+| `GET /pet/findByTags` | `pet find-by-tags TAG…` |
+| `GET /pet/{id}`, `DELETE` | `pet get ID`, `pet delete ID` |
+| `POST /pet/{id}/uploadImage` | `pet upload-image ID FILE` |
+| `GET /store/inventory` | `store inventory` |
+| `POST /store/order` | `store order PET_ID` |
+| `GET /store/order/{id}`, `DELETE` | `store get-order ID`, `store delete-order ID` |
+| `POST /user` | `user create NAME --password-stdin` |
+| `POST /user/createWithList` | `user create-with-list FILE` |
+| `GET /user/login`, `/user/logout` | `user login NAME`, `user logout` |
+| `GET /user/{name}`, `PUT`, `DELETE` | `user get NAME`, `user update NAME`, `user delete NAME` |
+
+`petstore --help`, and `--help` after any command, list the options.
+
+- Results print as the API's JSON, so you can pipe them to `jq`. Deletes,
+  uploads, login and logout print a short line.
+- A refused command prints `error: …` and exits `1`. A mistyped one exits `2`.
+- Passwords are read from standard input, so they stay out of your shell
+  history and the process list.
+- `FILE` may be `-` for standard input. `--category` and `--tag` take `NAME` or
+  `ID:NAME`.
+- `--api-key` is compared with `PETSTORE_API_KEY`, as the server compares the
+  header. It applies the same rules to both interfaces; it doesn't protect the
+  database, which anyone with `DATABASE_URL` can already write to.
+
+## Look at the events
+
+After either of the above:
 
 ```sh
 docker compose -f examples/petstore/compose.yaml exec postgres \
@@ -49,8 +102,8 @@ docker compose -f examples/petstore/compose.yaml exec postgres \
   -c 'SELECT id, resource, resource_id, action, actor, payload FROM events ORDER BY id'
 ```
 
-The four writes above (the pet, the order, the update and the user) are four
-rows. Reads and logins write none.
+Each write above is one row: from the HTTP requests, the pet, the order, the
+update and the user. Commands write the same rows. Reads and logins write none.
 
 ## The outbox
 
@@ -87,12 +140,14 @@ below the highest `id` it has seen is already visible.
 | [`domain.rs`](domain.rs) | resources, validations, password hashing, policies, the `login` action |
 | [`db.rs`](db.rs) | the PostgreSQL `DataLayer`, its transactional `Store`, and two typed queries (inventory, find by tags) |
 | [`outbox.rs`](outbox.rs) | the `EventStager` |
+| [`ops.rs`](ops.rs) | the 19 operations, shared by both interfaces |
 | [`api.rs`](api.rs) | the HTTP handlers |
+| [`cli.rs`](cli.rs) | the command line |
 | [`tests.rs`](tests.rs) | the tests, including the conformance kit |
 
 ## Who may do what
 
-| Anyone | Needs the `api_key` header |
+| Anyone | Needs the `api_key` header or `--api-key` |
 |---|---|
 | read pets, orders, users, inventory | add, change and delete pets; upload images |
 | place an order | delete an order |
@@ -101,7 +156,7 @@ below the highest `id` it has seen is already visible.
 ## Differences from the hosted Petstore
 
 All 19 operations are served under `/api/v3`, as JSON only (no XML or form
-bodies). Beyond that:
+bodies). Beyond that, for both interfaces where it applies:
 
 - `login` checks the password but issues no session; there is no OAuth flow.
 - Passwords are stored as Argon2 hashes and never returned.
