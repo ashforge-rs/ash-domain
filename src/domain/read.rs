@@ -16,7 +16,7 @@ use crate::filter::Filter;
 use crate::policy::{Decision, ReadReport};
 use crate::query::Query;
 use crate::resource::{Cardinality, Relationship, Resource};
-use crate::trace::{trace_event, trace_span};
+use crate::trace::{Instrument, trace_event, trace_span};
 use crate::value::{FromRecord, Record, Value};
 
 use super::{Domain, find_action};
@@ -336,90 +336,94 @@ impl Domain {
         // `run` (nesting under its span) and directly via
         // `read`/`read_authorized`/`read_loaded`, so it must carry a span either
         // way. Structure only — the param bag is never captured.
-        let _span = trace_span!(
+        let span = trace_span!(
             &self.trace_gate,
             "read",
             resource = R::NAME,
             action = action
         );
+        // Everything from here runs inside the span.
+        async move {
+            let tenant_strategy = R::tenant();
+            // A read may opt out of tenant scoping (a sanctioned cross-tenant read);
+            // writes never can — hence a read-specific scoping path, not `resolve_tenant`.
+            self.scope_read_by_tenant(
+                &mut query,
+                tenant_strategy.as_ref(),
+                R::NAME,
+                ctx.tenant(),
+                ctx.is_cross_tenant(),
+            )?;
 
-        let tenant_strategy = R::tenant();
-        // A read may opt out of tenant scoping (a sanctioned cross-tenant read);
-        // writes never can — hence a read-specific scoping path, not `resolve_tenant`.
-        self.scope_read_by_tenant(
-            &mut query,
-            tenant_strategy.as_ref(),
-            R::NAME,
-            ctx.tenant(),
-            ctx.is_cross_tenant(),
-        )?;
+            for prep in &def.preparations {
+                prep.prepare(&mut query).await?;
+            }
+            // After the preparations, which may add sort keys of their own: make the
+            // order total, then check the sort and paging position against it.
+            add_tie_breaker(&mut query, &R::attributes(), &R::primary_key());
+            validate_sort(&query, &R::attributes(), R::NAME)?;
+            trace_event!(&self.trace_gate, "prepared");
+            // Authorize before anything observable runs: policies judge the query as
+            // the caller (plus the action's own preparations) shaped it; extensions
+            // never see a denied read.
+            if let Err(e) = self
+                .authorize_read(R::NAME, action, &query, actor.as_ref())
+                .await
+            {
+                trace_event!(&self.trace_gate, "denied", reason = %e);
+                return Err(e);
+            }
+            trace_event!(&self.trace_gate, "authorized");
+            for ext in self.extensions.iter() {
+                ext.before_read(R::NAME, action, &mut query, actor.as_ref())
+                    .await?;
+            }
 
-        for prep in &def.preparations {
-            prep.prepare(&mut query).await?;
-        }
-        // After the preparations, which may add sort keys of their own: make the
-        // order total, then check the sort and paging position against it.
-        add_tie_breaker(&mut query, &R::attributes(), &R::primary_key());
-        validate_sort(&query, &R::attributes(), R::NAME)?;
-        trace_event!(&self.trace_gate, "prepared");
-        // Authorize before anything observable runs: policies judge the query as
-        // the caller (plus the action's own preparations) shaped it; extensions
-        // never see a denied read.
-        if let Err(e) = self
-            .authorize_read(R::NAME, action, &query, actor.as_ref())
-            .await
-        {
-            trace_event!(&self.trace_gate, "denied", reason = %e);
-            return Err(e);
-        }
-        trace_event!(&self.trace_gate, "authorized");
-        for ext in self.extensions.iter() {
-            ext.before_read(R::NAME, action, &mut query, actor.as_ref())
+            // Resolve every `Filter::Related` into a plain `In` over this resource's
+            // join key, by reading the related keys through the layer — so a layer
+            // never has to understand relationships.
+            if let Some(filter) = query.filter.take() {
+                query.filter = Some(self.resolve_related(ctx, R::NAME, filter).await?);
+            }
+
+            let mut records = self.execute_query(ctx, &query).await?;
+            trace_event!(&self.trace_gate, "read", rows = records.len());
+            for ext in self.extensions.iter() {
+                ext.after_read(R::NAME, action, &mut records, actor.as_ref())
+                    .await?;
+            }
+
+            // Field-level authorization: null out any attribute a policy forbids the
+            // actor from seeing, and record what was hidden. Runs after extensions
+            // so it has the final row values.
+            let attrs = R::attributes();
+            let mut report = self
+                .redact_records(R::NAME, action, &attrs, actor.as_ref(), &mut records)
                 .await?;
+            refuse_hidden_sort(&report, &caller_sort, R::NAME)?;
+            report.resume = resume_after(&records, &query);
+            if let Some(caller) = caller_filter
+                && hides_a_filtered_field(&report, &caller)
+            {
+                // Relationship parts of the caller's filter are resolved again
+                // only here, in the rare case a row hides a field the caller
+                // filtered on.
+                let caller = if caller.has_related() {
+                    self.resolve_related(ctx, R::NAME, caller).await?
+                } else {
+                    caller
+                };
+                withhold_hidden_matches(&mut records, &mut report, &caller);
+            }
+            trace_event!(
+                &self.trace_gate,
+                "redacted",
+                hidden = report.redactions.len()
+            );
+            Ok((records, query, report))
         }
-
-        // Resolve every `Filter::Related` into a plain `In` over this resource's
-        // join key, by reading the related keys through the layer — so a layer
-        // never has to understand relationships.
-        if let Some(filter) = query.filter.take() {
-            query.filter = Some(self.resolve_related(ctx, R::NAME, filter).await?);
-        }
-
-        let mut records = self.execute_query(ctx, &query).await?;
-        trace_event!(&self.trace_gate, "read", rows = records.len());
-        for ext in self.extensions.iter() {
-            ext.after_read(R::NAME, action, &mut records, actor.as_ref())
-                .await?;
-        }
-
-        // Field-level authorization: null out any attribute a policy forbids the
-        // actor from seeing, and record what was hidden. Runs after extensions
-        // so it has the final row values.
-        let attrs = R::attributes();
-        let mut report = self
-            .redact_records(R::NAME, action, &attrs, actor.as_ref(), &mut records)
-            .await?;
-        refuse_hidden_sort(&report, &caller_sort, R::NAME)?;
-        report.resume = resume_after(&records, &query);
-        if let Some(caller) = caller_filter
-            && hides_a_filtered_field(&report, &caller)
-        {
-            // Relationship parts of the caller's filter are resolved again
-            // only here, in the rare case a row hides a field the caller
-            // filtered on.
-            let caller = if caller.has_related() {
-                self.resolve_related(ctx, R::NAME, caller).await?
-            } else {
-                caller
-            };
-            withhold_hidden_matches(&mut records, &mut report, &caller);
-        }
-        trace_event!(
-            &self.trace_gate,
-            "redacted",
-            hidden = report.redactions.len()
-        );
-        Ok((records, query, report))
+        .instrument(span)
+        .await
     }
 
     /// Run `query` against the context's data layer.

@@ -82,7 +82,7 @@ use crate::id::IdGenerator;
 use crate::policy::PolicySet;
 use crate::query::Query;
 use crate::resource::{ErasedResource, Resource};
-use crate::trace::trace_span;
+use crate::trace::{Instrument, trace_span};
 use crate::value::{IntoRecord, Record, Value};
 
 /// The registry + executor for a set of resources.
@@ -532,7 +532,7 @@ impl Domain {
         // Root span for the whole action; each pipeline stage below emits an
         // event that nests inside it. Fields are structure only (names + kind),
         // never attribute values — see `crate::trace`.
-        let _span = trace_span!(
+        let span = trace_span!(
             &self.trace_gate,
             "action",
             resource = R::NAME,
@@ -545,7 +545,10 @@ impl Domain {
         let started = self.metrics.as_ref().map(|_| std::time::Instant::now());
         let kind = def.kind;
 
-        let result = self.dispatch_action::<R>(ctx, action, def, input).await;
+        let result = self
+            .dispatch_action::<R>(ctx, action, def, input)
+            .instrument(span)
+            .await;
 
         // One sample per action, classified by how it finished. Emitted after the
         // pipeline so a metrics failure can never affect the result.

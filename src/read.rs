@@ -834,14 +834,8 @@ impl<T> OffsetPage<T> {
 
 // ── the four run shapes ──────────────────────────────────────────────────────
 
-/// The boxed future a [`ReadRequest`] resolves to. `Send` on a default build;
-/// with the `trace` feature the pipeline holds a span guard across `.await`s,
-/// making **every** domain future `!Send` (a pre-existing property of that
-/// feature, not specific to this builder), so the alias mirrors that.
-#[cfg(not(feature = "trace"))]
+/// The boxed future a [`ReadRequest`] resolves to.
 type ReadFut<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
-#[cfg(feature = "trace")]
-type ReadFut<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + 'a>>;
 
 impl<'a, R, B> IntoFuture for ReadRequest<'a, R, B, NoLoad, NoReport>
 where

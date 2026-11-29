@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an error, so its outbox stayed empty. Registering both (as the docs' examples
   did) hid it. Released versions have the bug: until you upgrade, register an
   event handler that does nothing next to your stager.
+- With the `trace` feature, action futures are `Send` again, so actions can run
+  in an HTTP handler or a spawned task. Spans are now attached to the future
+  instead of held as an entered guard across `.await`s.
 
 ### Added
 

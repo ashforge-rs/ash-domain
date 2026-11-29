@@ -47,30 +47,44 @@ pub(crate) fn enabled(gate: &AtomicBool) -> bool {
     gate.load(Ordering::Relaxed)
 }
 
-/// Open an action **span** covering the whole pipeline run, if the gate is on.
-///
-/// Returns an entered-span guard (feature on) or `()` (feature off); either way
-/// the caller binds it with `let _span = trace_span!(...)` and it drops at the
-/// end of the pipeline. Fields must be non-sensitive (names, kinds, counts).
+/// Attaches a span to a future, which enters it on every poll and leaves it when
+/// it yields. An entered-span guard held across an `.await` would make the
+/// future `!Send`, and would leave the span entered for whatever else the thread
+/// runs meanwhile.
+#[cfg(feature = "trace")]
+pub(crate) use tracing::Instrument;
+
+/// Feature-off form: the future is returned as it is.
+#[cfg(not(feature = "trace"))]
+pub(crate) trait Instrument: Sized {
+    fn instrument(self, _span: DisabledSpan) -> Self {
+        self
+    }
+}
+
+#[cfg(not(feature = "trace"))]
+impl<F: std::future::Future> Instrument for F {}
+
+/// Make an action **span** for the pipeline run, disabled if the gate is off.
+/// Attach it to the pipeline's future with [`Instrument::instrument`]. Fields
+/// must be non-sensitive (names, kinds, counts).
 ///
 /// ```ignore
-/// let _span = trace_span!(&self.trace_gate, "action", resource = R::NAME, action = name);
+/// let span = trace_span!(&self.trace_gate, "action", resource = R::NAME, action = name);
+/// self.pipeline().instrument(span).await
 /// ```
 #[cfg(feature = "trace")]
 macro_rules! trace_span {
     ($gate:expr, $name:expr, $($field:tt)*) => {{
         if $crate::trace::enabled($gate) {
-            let span = ::tracing::info_span!($name, $($field)*);
-            Some(span.entered())
+            ::tracing::info_span!($name, $($field)*)
         } else {
-            None
+            ::tracing::Span::none()
         }
     }};
 }
 
-/// A zero-sized stand-in for a span guard when the `trace` feature is off, so the
-/// caller's `let _span = trace_span!(...)` binds a real (droppable) value rather
-/// than a bare `()` — which keeps clippy quiet on the disabled path.
+/// A zero-sized stand-in for a span when the `trace` feature is off.
 #[cfg(not(feature = "trace"))]
 pub(crate) struct DisabledSpan;
 
