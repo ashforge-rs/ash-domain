@@ -20,6 +20,7 @@
 //! | `ops.rs` | the 19 operations, shared by both interfaces |
 //! | `api.rs` | the HTTP interface |
 //! | `cli.rs` | the command-line interface |
+//! | `sandbox_tests.rs` | the domain under the sandbox (`--features sandbox`) |
 
 mod api;
 mod cli;
@@ -27,6 +28,8 @@ mod db;
 mod domain;
 mod ops;
 mod outbox;
+#[cfg(all(test, feature = "sandbox"))]
+mod sandbox_tests;
 #[cfg(test)]
 mod tests;
 

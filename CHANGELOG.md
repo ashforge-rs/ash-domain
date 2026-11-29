@@ -75,7 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with a transactional `Store`, an outbox that writes an `events` table, typed
   queries, policies and password hashing. The same operations are available as
   a command line, and `PETSTORE_STORE=sqlite` runs it on SQLite instead. CI
-  tests it against both.
+  tests it against both, and its domain under the `sandbox`.
 
 ### Tooling
 

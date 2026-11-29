@@ -184,7 +184,8 @@ not the database, so both accept the same input and return the same text.
 | [`ops.rs`](ops.rs) | the 19 operations, shared by both interfaces |
 | [`api.rs`](api.rs) | the HTTP handlers |
 | [`cli.rs`](cli.rs) | the command line |
-| [`tests.rs`](tests.rs) | the tests, including the conformance kit |
+| [`tests.rs`](tests.rs) | the tests on real stores, including the conformance kit |
+| [`sandbox_tests.rs`](sandbox_tests.rs) | the domain under the sandbox |
 
 ## Who may do what
 
@@ -225,3 +226,37 @@ cargo test --example petstore -- --include-ignored    # and PostgreSQL
 
 A plain `cargo test` runs the SQLite ones and reports PostgreSQL's as ignored,
 so it needs no database server.
+
+### In the sandbox
+
+[`sandbox_tests.rs`](sandbox_tests.rs) runs the same domain under ash-domain's
+`sandbox`: no database, time and ids fixed, every write and transaction recorded
+in order, and failures injected on purpose.
+
+```sh
+cargo test --example petstore --features sandbox sandbox
+# print one scenario's effect log
+cargo test --example petstore --features sandbox a_write_and_its_event -- --nocapture
+```
+
+A scenario asserts the whole sequence of what the domain did:
+
+```text
+begin → create pet → create events → commit → event pet.create
+```
+
+| Scenario | What survives |
+|---|---|
+| the outbox write fails | nothing: rolled back |
+| the pet write fails | nothing |
+| the commit fails, or `begin` does | nothing |
+| the second event of a batch fails | no user and no event |
+| a post-commit handler fails | the pet and its event, though the caller gets an error |
+| the store has no transactions | nothing: the write is refused |
+
+It also checks that a refused or invalid write never opens a transaction, and
+that a password never reaches the store, an event or a reader in plain text.
+
+These show what the domain asks of a store and what it does when the store
+fails. They don't test SQL, constraints or the HTTP and command-line layers;
+the tests above do.

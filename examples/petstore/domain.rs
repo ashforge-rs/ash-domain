@@ -10,8 +10,8 @@ use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use ash_domain::action::Changeset;
 use ash_domain::{
-    ActionKind, Decision, Domain, Embeddable, Error, Filter, HandlerContext, PolicyCheck,
-    PolicyRequest, PolicySet, Query, Resource, Result, ScopedPolicy, Value, ValueEnum,
+    ActionKind, Decision, Domain, DomainBuilder, Embeddable, Error, Filter, HandlerContext,
+    PolicyCheck, PolicyRequest, PolicySet, Query, Resource, Result, ScopedPolicy, Value, ValueEnum,
 };
 use serde::{Deserialize, Serialize};
 use time::format_description::BorrowedFormatItem;
@@ -299,13 +299,17 @@ fn next_id(_resource: &str, _pk: &str) -> i64 {
     LAST.fetch_add(1, Ordering::SeqCst) + 1
 }
 
-/// Build the domain. Registering the [`Outbox`] stager means every create,
-/// update and destroy writes its event in the same transaction, and that the
-/// domain refuses to write through a store without transactions.
-pub fn build() -> Domain {
+/// Everything the application and its tests share: the resources, the policies
+/// and the [`Outbox`] stager. The caller adds what differs, such as where ids
+/// and the time come from.
+///
+/// With a stager registered, every create, update and destroy writes its event
+/// in the same transaction, and the domain refuses to write through a store
+/// without transactions.
+pub fn configure(builder: DomainBuilder) -> DomainBuilder {
     let policies =
         PolicySet::new().with(ScopedPolicy::domain("store-rules", Arc::new(store_rules)));
-    Domain::builder()
+    builder
         .register::<Pet>()
         .register::<PetImage>()
         .register::<Order>()
@@ -313,6 +317,9 @@ pub fn build() -> Domain {
         .register::<StatusCount>()
         .policies(policies)
         .event_stager(Arc::new(Outbox))
-        .id_generator(next_id)
-        .build()
+}
+
+/// The domain as the application runs it.
+pub fn build() -> Domain {
+    configure(Domain::builder()).id_generator(next_id).build()
 }
