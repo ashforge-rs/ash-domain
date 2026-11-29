@@ -67,6 +67,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   conditional (versioned) writes, all-or-nothing batches and cursor paging,
   driven by a table description. Its tests run the conformance kit
   (`cargo test --example todo_sqlite`), and CI runs them.
+- New `petstore`: the Swagger Petstore's 19 operations over HTTP on PostgreSQL,
+  with a transactional `Store`, an outbox that writes an `events` table, typed
+  queries, policies and password hashing. CI tests it against PostgreSQL.
 
 ### Tooling
 

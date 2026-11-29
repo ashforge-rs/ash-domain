@@ -112,14 +112,20 @@ tokio = { version = "1", features = ["sync", "time", "rt"], optional = true }
 
 [dev-dependencies]
 # Doc examples and the integration tests drive the async API on a real runtime
-# (the doc examples double as smoke tests).
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
+# (the doc examples double as smoke tests). `net`, `signal` and `sync` are for
+# the `petstore` example's server.
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "signal", "sync"] }
 # Integration tests implement the async traits (changes, preparations,
 # generic handlers, policies) directly.
 async-trait = "0.1"
-# The `todo_sqlite` example implements the `DataLayer` trait over a real SQLite
-# database. Bundled driver, no system libsqlite3 needed.
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros"] }
+# The `todo_sqlite` and `petstore` examples implement the `DataLayer` trait over
+# real databases. The SQLite driver is bundled, no system libsqlite3 needed.
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "macros"] }
+# The `petstore` example: its HTTP server, password hashing, and (in its tests)
+# calling the router without a socket.
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+argon2 = "0.5"
+tower = { version = "0.5", features = ["util"] }
 criterion = { version = "0.5", features = ["async_tokio"] }
 
 [[example]]
@@ -130,6 +136,12 @@ required-features = ["derive"]
 name = "todo_sqlite"
 required-features = ["derive"]
 # Its tests run the conformance kit against the SQLite layer.
+test = true
+
+[[example]]
+name = "petstore"
+required-features = ["derive"]
+# Its tests that need PostgreSQL are `#[ignore]`d; see its README.
 test = true
 
 [[example]]

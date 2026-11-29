@@ -52,6 +52,29 @@ jobs:
           key: ${{ matrix.toolchain }}
       - run: cargo test --workspace --all-features
 
+  # The petstore example's tests against a real PostgreSQL. The other jobs
+  # build it, and report those tests as ignored.
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: petstore
+          POSTGRES_DB: petstore
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d petstore"
+          --health-interval 1s
+          --health-timeout 3s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --example petstore -- --include-ignored
+
   # The crate with every optional feature off, including the derive macros.
   # Doctests are skipped: they use the derive, and run in the job above.
   minimal:
