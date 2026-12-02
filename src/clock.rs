@@ -1,4 +1,4 @@
-//! The [`Clock`] seam — where record timestamps come from.
+//! The [`Clock`] trait — where record timestamps come from.
 //!
 //! Timestamps (e.g. `inserted_at` / `updated_at` attributes the domain stamps
 //! automatically) are read from a `Clock`, so they can come from the OS wall
@@ -6,7 +6,7 @@
 //! Hybrid Logical Clock (`AshTimeClock`) for causal ordering across nodes.
 //!
 //! Only [`SystemClock`] is unconditional: `ash-time` is an optional dependency,
-//! so a default build has the seam and the wall clock and links no HLC.
+//! so a default build has the trait and the wall clock and links no HLC.
 
 #[cfg(feature = "hlc")]
 use ash_time::HlcClock;

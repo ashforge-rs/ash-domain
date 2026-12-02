@@ -1,7 +1,7 @@
 //! Attributes: the typed fields that make up a [`Resource`](crate::Resource).
 //!
 //! Attributes are pure metadata. Their introspection (`resource.attributes()`)
-//! is the seam every extension reads — an API generator, an admin UI, or a
+//! is what every extension reads — an API generator, an admin UI, or a
 //! database-backed data layer all work purely from the declared attributes.
 //!
 //! An attribute is minimal: a `name`, a [`ty`](Attribute::ty), and an optional

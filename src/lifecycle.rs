@@ -1,4 +1,4 @@
-//! Orderly shutdown of a [`Domain`](crate::Domain): the [`Closable`] seam and
+//! Orderly shutdown of a [`Domain`](crate::Domain): the [`Closable`] trait and
 //! the close gate.
 //!
 //! A [`Domain`](crate::Domain) is an `Arc`-based registry + executor with no
@@ -9,7 +9,7 @@
 //! 1. **A close gate** — a shared [`AtomicBool`], the exact shape of the existing
 //!    `trace` gate. Once
 //!    [`begin_close`](crate::Domain::begin_close) flips it, every new call to
-//!    [`handle_action`](crate::Domain::handle_action) fails fast with
+//!    [`run`](crate::Domain::run) fails fast with
 //!    [`Error::Closing`](crate::Error::Closing) **before** it does anything
 //!    observable. It is a cooperative "stop accepting new work" signal, not a
 //!    forced halt: work another thread has already entered runs to completion
@@ -35,7 +35,7 @@
 //! handler had not yet pushed to an external broker when close ran are **not**
 //! drained or flushed by close, and **may be lost**. Durable delivery is the
 //! consumer's responsibility, exactly as it is on the normal event path — and
-//! the way to get it is [`EventHandler::stage`](crate::event::EventHandler::stage),
+//! the way to get it is [`EventStager::stage`](crate::EventStager::stage)(crate::event::EventStager::stage),
 //! which records the event inside the write's own transaction, before the commit
 //! and so before close can be in the way at all. Close shuts clients down; it does not become a delivery
 //! guarantee the rest of the core deliberately does not make.
@@ -104,7 +104,7 @@ pub trait Closable: Send + Sync + 'static {
 /// can shut them down deterministically (reverse registration order).
 ///
 /// Held as `Arc<dyn Closable>` — object-safe, `Send + Sync`, cheap to clone —
-/// mirroring how every other seam in the crate is stored.
+/// mirroring how every other extension trait in the crate is stored.
 pub(crate) type ClosableHandle = Arc<dyn Closable>;
 
 /// Read the close gate. Kept tiny and `#[inline]` so the open path (the common

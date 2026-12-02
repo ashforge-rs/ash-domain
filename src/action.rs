@@ -17,22 +17,49 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::context::Store;
 use crate::error::Result;
 use crate::query::Query;
-use crate::value::{FromRecord, IntoRecord, Record, Value};
+use crate::value::{FromRecord, Record, Value};
 
-/// The kind of an action.
+/// The kind of an action — which operation it performs.
+///
+/// An action's kind is fixed when it is declared: a `Create` action only ever
+/// inserts, an `Update` only ever modifies an existing row, a `Destroy` only
+/// ever removes one. Input of the wrong shape for the kind is rejected with
+/// [`Error::Invalid`](crate::Error::Invalid), so a policy that admits an action
+/// admits exactly that one operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionKind {
     /// Read records matching a query.
     Read,
-    /// Write to storage: insert, update, or delete a record. Which storage
-    /// operation runs is decided by the [`Domain`](crate::Domain) method the
-    /// caller invokes, not by the action itself.
-    Write,
+    /// Insert a new record (or a batch of them).
+    Create,
+    /// Modify an existing record, identified by its primary key.
+    Update,
+    /// Remove an existing record, identified by its primary key.
+    Destroy,
     /// A custom, named operation not tied to storage.
     Generic,
+}
+
+impl ActionKind {
+    /// `true` for the storage writes: [`Create`](ActionKind::Create),
+    /// [`Update`](ActionKind::Update) and [`Destroy`](ActionKind::Destroy).
+    pub fn is_write(self) -> bool {
+        matches!(self, Self::Create | Self::Update | Self::Destroy)
+    }
+
+    /// The lower-case name of the kind: `"read"`, `"create"`, `"update"`,
+    /// `"destroy"` or `"generic"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Create => "create",
+            Self::Update => "update",
+            Self::Destroy => "destroy",
+            Self::Generic => "generic",
+        }
+    }
 }
 
 /// A declared action on a resource.
@@ -72,10 +99,17 @@ impl ActionDef {
     pub fn read(name: impl Into<String>) -> Self {
         Self::new(name, ActionKind::Read)
     }
-    /// A `write` action. Whether it inserts, updates, or deletes is decided by
-    /// the [`Domain`](crate::Domain) method the caller invokes against it.
-    pub fn write(name: impl Into<String>) -> Self {
-        Self::new(name, ActionKind::Write)
+    /// A `create` action: inserts new records.
+    pub fn create(name: impl Into<String>) -> Self {
+        Self::new(name, ActionKind::Create)
+    }
+    /// An `update` action: modifies an existing record by primary key.
+    pub fn update(name: impl Into<String>) -> Self {
+        Self::new(name, ActionKind::Update)
+    }
+    /// A `destroy` action: removes an existing record by primary key.
+    pub fn destroy(name: impl Into<String>) -> Self {
+        Self::new(name, ActionKind::Destroy)
     }
     /// A `generic` action with a handler.
     pub fn generic(name: impl Into<String>, handler: Arc<dyn GenericHandler>) -> Self {
@@ -87,28 +121,27 @@ impl ActionDef {
     /// A `generic` action whose body is a **plain async closure** instead of a
     /// hand-written [`GenericHandler`] — the "very plain code" form.
     ///
-    /// The closure takes the [`Changeset`] by value and the optional
-    /// [`Store`] by reference, and returns the action's [`Value`].
+    /// The closure takes the [`Changeset`] by value and returns the action's
+    /// [`Value`].
     ///
     /// ```
     /// use ash_domain::action::ActionDef;
     /// use ash_domain::Value;
     ///
-    /// let preview = ActionDef::generic_lambda("shout", |cs, _store| async move {
+    /// let preview = ActionDef::generic_lambda("shout", |cs| async move {
     ///     let msg = cs.params.get("msg").and_then(Value::as_str).unwrap_or("");
     ///     Ok(Value::from(msg.to_uppercase()))
     /// });
     /// # let _ = preview;
     /// ```
     ///
-    /// **Store limitation.** Because the `store` is *borrowed*, a closure cannot
-    /// hold it across an `.await` — so a generic that reads or writes storage
-    /// (which awaits the [`DataLayer`](crate::DataLayer)) must be a hand-written
-    /// [`GenericHandler`] impl instead. `generic_lambda` is for pure computation
-    /// over the input; `change_lambda` and `prepare_lambda` have no such limit.
+    /// `generic_lambda` is for pure computation over the input. A handler that
+    /// reads or writes storage, or reaches the domain's clients, takes a
+    /// [`HandlerContext`](crate::HandlerContext): write it with
+    /// [`#[handler]`](macro@crate::handler) or implement [`GenericHandler`].
     pub fn generic_lambda<F, Fut>(name: impl Into<String>, lambda: F) -> Self
     where
-        F: Fn(Changeset, Option<&dyn Store>) -> Fut + Send + Sync + 'static,
+        F: Fn(Changeset) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Value>> + Send + 'static,
     {
         Self::generic(name, Arc::new(GenericLambda(lambda)))
@@ -122,7 +155,7 @@ impl ActionDef {
     /// use ash_domain::action::ActionDef;
     /// use ash_domain::Value;
     ///
-    /// let create = ActionDef::write("create").change_lambda(|mut cs| async move {
+    /// let create = ActionDef::create("create").change_lambda(|mut cs| async move {
     ///     if let Some(title) = cs.attribute("title").and_then(Value::as_str) {
     ///         cs.set_attribute("slug", title.to_lowercase().replace(' ', "-"));
     ///     }
@@ -150,7 +183,7 @@ impl ActionDef {
     /// use ash_domain::action::ActionDef;
     /// use ash_domain::{Error, Value};
     ///
-    /// let create = ActionDef::write("create").validate_lambda(|cs| async move {
+    /// let create = ActionDef::create("create").validate_lambda(|cs| async move {
     ///     match cs.attribute("title").and_then(Value::as_str) {
     ///         Some(t) if !t.trim().is_empty() => Ok(()),
     ///         _ => Err(Error::invalid_field("title", "title must not be blank")),
@@ -215,7 +248,7 @@ impl ActionDef {
     ///     async fn change(&self, cs: &mut Changeset) -> Result<()> { let _ = cs; Ok(()) }
     /// }
     ///
-    /// let create = ActionDef::write("create").change(Arc::new(Slugify));
+    /// let create = ActionDef::create("create").change(Arc::new(Slugify));
     /// # let _ = create;
     /// ```
     #[must_use]
@@ -250,7 +283,7 @@ impl ActionDef {
 /// `Clone` so a read-only [`Validation`] closure can take it by value (see
 /// [`ActionDef::validate_lambda`]); every field is itself cheaply cloneable
 /// (`String`, [`Record`], `Option<Value>`).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Changeset {
     /// The resource being acted on.
     pub resource: String,
@@ -312,35 +345,21 @@ impl Changeset {
     }
 }
 
-/// The result of a successfully executed action.
-#[derive(Clone, Debug)]
-pub enum ActionResult {
-    /// A single record (insert/update write, read-one).
-    Record(Record),
-    /// Multiple records (read).
-    Records(Vec<Record>),
-    /// A generic action's return value.
-    Value(Value),
-    /// No result (delete write).
-    None,
-}
-
-/// The input to [`Domain::handle_action`](crate::Domain::handle_action) — the
+/// The input to [`Domain::run`](crate::Domain::run) — the
 /// unified entry point for running any action by name.
 ///
 /// A single call site can drive a create, read, update, destroy, or generic
-/// action; the *shape* of the input, together with the action's declared
-/// [`ActionKind`], selects which one runs. There is no separate `create` vs
-/// `update` action kind ([`Write`](ActionKind::Write) covers both), so the
-/// presence of an `id` is what distinguishes them:
+/// action. The action's declared [`ActionKind`] decides which operation runs;
+/// the input must have the matching shape, or the call is rejected with
+/// [`Error::Invalid`](crate::Error::Invalid):
 ///
-/// | Action        | `ActionInput`                              |
-/// |---------------|--------------------------------------------|
-/// | create        | [`Params`](ActionInput::Params) with `id: None`     |
-/// | update        | [`Params`](ActionInput::Params) with `id: Some(_)`  |
-/// | destroy       | [`Empty`](ActionInput::Empty) with `id: Some(_)`    |
-/// | read          | [`Query`](ActionInput::Query)                       |
-/// | generic       | [`Params`](ActionInput::Params)/[`Empty`](ActionInput::Empty), `id: None` |
+/// | Action kind | `ActionInput`                                               |
+/// |-------------|-------------------------------------------------------------|
+/// | `Create`    | [`create`](ActionInput::create) or [`create_many`](ActionInput::create_many) |
+/// | `Update`    | [`update`](ActionInput::update) (params + id)               |
+/// | `Destroy`   | [`destroy`](ActionInput::destroy) (id)                      |
+/// | `Read`      | [`read`](ActionInput::read) (query)                         |
+/// | `Generic`   | [`generic`](ActionInput::generic) (params)                  |
 ///
 /// Use the constructors ([`create`](ActionInput::create),
 /// [`update`](ActionInput::update), [`read`](ActionInput::read),
@@ -348,9 +367,9 @@ pub enum ActionResult {
 /// than the variants directly — they name the intent and fill `id` correctly.
 #[derive(Clone, Debug)]
 pub enum ActionInput {
-    /// Parameters for a write (create/update) or a generic action, with an
-    /// optional target `id`. `Some(id)` on a [`Write`](ActionKind::Write) action
-    /// updates that record; `None` creates one.
+    /// Parameters for a create, update or generic action, with an optional
+    /// target `id`: `Some(id)` for an [`Update`](ActionKind::Update), `None`
+    /// for a [`Create`](ActionKind::Create) or [`Generic`](ActionKind::Generic).
     Params {
         /// The record identifying the target of an update, if any.
         id: Option<Value>,
@@ -370,8 +389,8 @@ pub enum ActionInput {
     /// A read [`Query`]. Boxed because a `Query` is much
     /// larger than the other variants; the box keeps `ActionInput` small.
     Query(Box<Query>),
-    /// No parameters, with an optional target `id`. `Some(id)` on a
-    /// [`Write`](ActionKind::Write) action destroys that record; `None` runs a
+    /// No parameters, with an optional target `id`. `Some(id)` for a
+    /// [`Destroy`](ActionKind::Destroy); `None` runs a
     /// param-less generic action.
     Empty {
         /// The record to destroy, if this drives a destroy.
@@ -380,67 +399,25 @@ pub enum ActionInput {
 }
 
 impl ActionInput {
-    /// Input for a **create**: params, no target id.
+    /// Input for a **create**: the new record's params.
     ///
-    /// Fallible: [`IntoRecord`] now returns a [`Result`] so an out-of-`i64`-range
-    /// integer field fails loudly rather than silently truncating (see
-    /// [`IntoRecord`]). For a params source that cannot fail — a [`Record`] built
-    /// by hand — the `Err` arm is unreachable.
-    pub fn create(params: impl IntoRecord) -> Result<Self> {
-        Ok(Self::Params {
-            id: None,
-            params: params.into_record()?,
-        })
-    }
-
-    /// Input for a **create** from a plain [`Record`] — the infallible sibling
-    /// of [`create`](ActionInput::create). A `Record` is already the neutral
-    /// form, so there is no conversion to fail and no `?`/`unwrap()` at the
-    /// call site.
-    pub fn create_record(params: Record) -> Self {
+    /// For a typed struct, convert it first with
+    /// [`into_record`](crate::IntoRecord::into_record) — or use
+    /// [`Domain::create`](crate::Domain::create), which takes it directly.
+    pub fn create(params: Record) -> Self {
         Self::Params { id: None, params }
     }
 
     /// Input for a **batch create**: one param bag per row.
     ///
-    /// Fallible for the same reason as [`create`](ActionInput::create) — a row
-    /// whose conversion fails takes the whole batch with it, before any row is
-    /// staged, let alone persisted.
-    ///
     /// The batch is bounded: a domain refuses more rows than
-    /// [`DomainConfig::max_batch`](crate::DomainConfig::max_batch) allows.
-    pub fn create_many<I, T>(rows: I) -> Result<Self>
-    where
-        I: IntoIterator<Item = T>,
-        T: IntoRecord,
-    {
-        Ok(Self::Batch {
-            rows: rows
-                .into_iter()
-                .map(IntoRecord::into_record)
-                .collect::<Result<Vec<_>>>()?,
-        })
-    }
-
-    /// Input for a **batch create** from plain [`Record`]s — the infallible
-    /// sibling of [`create_many`](ActionInput::create_many).
-    pub fn create_many_records(rows: Vec<Record>) -> Self {
+    /// [`DomainBuilder::max_batch`](crate::DomainBuilder::max_batch) allows.
+    pub fn create_many(rows: Vec<Record>) -> Self {
         Self::Batch { rows }
     }
 
-    /// Input for an **update**: params applied to the record `id`. Fallible for
-    /// the same reason as [`create`](ActionInput::create).
-    pub fn update(id: impl Into<Value>, params: impl IntoRecord) -> Result<Self> {
-        Ok(Self::Params {
-            id: Some(id.into()),
-            params: params.into_record()?,
-        })
-    }
-
-    /// Input for an **update** from a plain [`Record`] — the infallible sibling
-    /// of [`update`](ActionInput::update), for the same reason as
-    /// [`create_record`](ActionInput::create_record).
-    pub fn update_record(id: impl Into<Value>, params: Record) -> Self {
+    /// Input for an **update**: `params` applied to the record `id`.
+    pub fn update(id: impl Into<Value>, params: Record) -> Self {
         Self::Params {
             id: Some(id.into()),
             params,
@@ -462,24 +439,14 @@ impl ActionInput {
         }
     }
 
-    /// Input for a **generic** action: its params (use [`Self::create`]'s empty
-    /// form, or pass an empty record for a param-less handler). Fallible for the
-    /// same reason as [`create`](ActionInput::create).
-    pub fn generic(input: impl IntoRecord) -> Result<Self> {
-        Ok(Self::Params {
-            id: None,
-            params: input.into_record()?,
-        })
-    }
-
-    /// Input for a **generic** action from a plain [`Record`] — the infallible
-    /// sibling of [`generic`](ActionInput::generic).
-    pub fn generic_record(params: Record) -> Self {
+    /// Input for a **generic** action: its params (an empty [`Record`] for a
+    /// param-less handler).
+    pub fn generic(params: Record) -> Self {
         Self::Params { id: None, params }
     }
 }
 
-/// The result of [`Domain::handle_action`](crate::Domain::handle_action).
+/// The result of [`Domain::run`](crate::Domain::run).
 ///
 /// One enum spans every action shape: a write yields a [`Record`](ActionOutcome::Record),
 /// a read yields [`Records`](ActionOutcome::Records), a generic action a
@@ -576,7 +543,7 @@ pub trait Preparation: Send + Sync {
 /// Transforms a changeset: sets attributes, derives values, or rejects the
 /// action by returning `Err`.
 ///
-/// This is the single write-pipeline seam. Deriving a value and rejecting bad
+/// This is the single write-pipeline step. Deriving a value and rejecting bad
 /// input are the same shape — implement the trait on your own type:
 ///
 /// ```
@@ -647,27 +614,27 @@ pub trait Validation: Send + Sync {
 /// The body of a [`ActionKind::Generic`] action.
 ///
 /// A generic action is any operation that isn't plain CRUD. The handler gets the
-/// [`Changeset`] (its input params and the actor) and an optional [`Store`]. When
-/// run through [`Domain::handle_action`](crate::Domain::handle_action) the store is
-/// always `Some` — a generic action receives the context's persistence backend and
-/// may read or write; the `Option` remains for hand-built handler contexts that
-/// supply no store.
+/// [`Changeset`] (its input params and the actor) and a
+/// [`HandlerContext`](crate::HandlerContext): the context's [`Store`](crate::Store), read-only
+/// request state, the domain's shared clients, and a scratch bag whose contents
+/// are merged back into the caller's context when the handler succeeds.
 ///
 /// The store is reached through the abstract [`DataLayer`](crate::DataLayer), so
 /// a handler reads and writes without caring whether that layer is in memory, a
-/// local file, a database, or a socket to a remote store:
+/// local file, a database, or a socket to a remote store. The
+/// [`#[handler]`](macro@crate::handler) attribute writes one as a function.
 ///
 /// ```
 /// use ash_domain::action::{Changeset, GenericHandler};
-/// use ash_domain::{Query, Result, Store, Value};
+/// use ash_domain::{Error, HandlerContext, Query, Result, Value};
 ///
 /// /// Counts the records of a resource named by the `of` param.
 /// struct CountAll;
 ///
 /// #[async_trait::async_trait]
 /// impl GenericHandler for CountAll {
-///     async fn run(&self, cs: &mut Changeset, store: Option<&dyn Store>) -> Result<Value> {
-///         let store = store.ok_or_else(|| ash_domain::Error::invalid("needs a store"))?;
+///     async fn run(&self, cs: &mut Changeset, ctx: &mut HandlerContext<'_>) -> Result<Value> {
+///         let store = ctx.store().ok_or_else(|| Error::invalid("needs a store"))?;
 ///         let of = cs.params.get("of").and_then(Value::as_str).unwrap_or("");
 ///         let rows = store.layer().read(&Query::new(of)).await?;
 ///         Ok(Value::Int(rows.len() as i64))
@@ -676,27 +643,12 @@ pub trait Validation: Send + Sync {
 /// ```
 #[async_trait]
 pub trait GenericHandler: Send + Sync {
-    /// Run the custom operation, returning its result value. `store` is `Some`
-    /// when invoked on a persistence-backed context, `None` otherwise.
-    async fn run(&self, changeset: &mut Changeset, store: Option<&dyn Store>) -> Result<Value>;
-
-    /// Run the custom operation with a derived [`HandlerContext`](crate::HandlerContext)
-    /// — the richer, scoped view of the operation (domain handle, read-only
-    /// actor/tenant/meta, and a scratch bag for enrichment).
-    ///
-    /// **Defaults to [`run`](GenericHandler::run)**, reaching the store through
-    /// the context, so every existing handler keeps working unchanged. Override
-    /// this instead of `run` when the handler needs the domain, the request
-    /// metadata, or wants to record enrichment into
-    /// [`scratch`](crate::HandlerContext::scratch_mut). The domain calls this
-    /// method; `run` remains the delegate a plain handler implements.
-    async fn run_ctx(
+    /// Run the custom operation, returning its result value.
+    async fn run(
         &self,
         changeset: &mut Changeset,
         ctx: &mut crate::HandlerContext<'_>,
-    ) -> Result<Value> {
-        self.run(changeset, ctx.store()).await
-    }
+    ) -> Result<Value>;
 }
 
 // ── lambda adapters ──────────────────────────────────────────────────────────
@@ -760,18 +712,21 @@ where
 }
 
 /// Adapts a closure into a [`GenericHandler`]. Built by
-/// [`ActionDef::generic_lambda`]. The store stays borrowed (it can't be owned —
-/// it lives in the context); only the changeset is passed by value.
+/// [`ActionDef::generic_lambda`]; the changeset is passed by value.
 struct GenericLambda<F>(F);
 
 #[async_trait]
 impl<F, Fut> GenericHandler for GenericLambda<F>
 where
-    F: Fn(Changeset, Option<&dyn Store>) -> Fut + Send + Sync,
+    F: Fn(Changeset) -> Fut + Send + Sync,
     Fut: Future<Output = Result<Value>> + Send,
 {
-    async fn run(&self, changeset: &mut Changeset, store: Option<&dyn Store>) -> Result<Value> {
+    async fn run(
+        &self,
+        changeset: &mut Changeset,
+        _ctx: &mut crate::HandlerContext<'_>,
+    ) -> Result<Value> {
         let taken = std::mem::replace(changeset, changeset.placeholder());
-        (self.0)(taken, store).await
+        (self.0)(taken).await
     }
 }

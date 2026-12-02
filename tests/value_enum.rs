@@ -10,6 +10,7 @@
 //!
 //! External test crate on purpose: the derive expands to `::ash_domain::…` paths
 //! that only resolve outside `ash-domain` itself.
+#![cfg(feature = "derive")]
 
 use std::sync::Arc;
 
@@ -45,20 +46,22 @@ fn task_domain() -> Domain {
 async fn enum_field_round_trips_through_create_and_get() {
     let domain = task_domain();
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
-    let mut tasks = domain.bind(&mut ctx);
-
-    let created = tasks
-        .create::<Task>(Task {
-            message: "ship it".into(),
-            status: Status::InProgress,
-            ..Default::default()
-        })
+    let created = domain
+        .create::<Task>(
+            &mut ctx,
+            Task {
+                message: "ship it".into(),
+                status: Status::InProgress,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     assert_eq!(created.status, Status::InProgress);
 
-    let got = tasks
-        .get::<Task>(created.id.clone())
+    let got = domain
+        .read::<Task>(&ctx)
+        .get(created.id.clone())
         .await
         .unwrap()
         .expect("row present");

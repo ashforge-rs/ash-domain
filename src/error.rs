@@ -28,7 +28,7 @@ pub enum Error {
     Forbidden(String),
 
     /// A policy could not reach a decision — typically an external
-    /// [`PolicyClient`](crate::PolicyClient) backend failed or timed out
+    /// [`Policy`](crate::Policy) backend failed or timed out
     /// ([`Decision::Error`](crate::Decision::Error)). Distinct from
     /// [`Forbidden`](Error::Forbidden): the action is aborted **fail-closed**,
     /// but this signals an authorization *outage*, not a deliberate denial, so a

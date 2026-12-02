@@ -1,7 +1,7 @@
 //! The registry, as data: [`DomainSchema`] and the JSON Schema export.
 //!
 //! A [`Domain`] already knows the exact shape of every resource
-//! it will serve — that is what [`try_new`](crate::Domain::try_new) validated.
+//! it will serve — that is what [`try_build`](crate::DomainBuilder::try_build) validated.
 //! This module hands that knowledge back as an inspectable, serializable value,
 //! so the things a resource-oriented framework is *supposed* to derive (an API
 //! description, an admin UI, a client type, a doc page, a fixture generator) can
@@ -12,7 +12,7 @@
 //! registered resources and returns; calling it twice returns the same thing.
 //!
 //! ```
-//! use ash_domain::{erase, Domain, Record, Resource};
+//! use ash_domain::{Domain, Record, Resource};
 //! # use ash_domain::action::ActionDef;
 //! # use ash_domain::attribute::Attribute;
 //! struct Note;
@@ -52,7 +52,6 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 
-use crate::action::ActionKind;
 use crate::aggregate::{Aggregate, AggregateKind};
 use crate::attribute::{AttrType, Attribute};
 use crate::domain::Domain;
@@ -110,7 +109,7 @@ impl Domain {
                         .iter()
                         .map(|def| ActionSchema {
                             name: def.name.clone(),
-                            kind: kind_name(def.kind),
+                            kind: def.kind.as_str(),
                         })
                         .collect(),
                     tenant: resource.tenant().as_ref().map(TenantSchema::of),
@@ -576,18 +575,10 @@ impl AggregateSchema {
 /// One declared action.
 #[derive(Debug, Clone, Serialize)]
 pub struct ActionSchema {
-    /// The action name — what `handle_action` is called with.
+    /// The action name — what `run` is called with.
     pub name: String,
-    /// `"read"` / `"write"` / `"generic"`.
+    /// `"read"` / `"create"` / `"update"` / `"destroy"` / `"generic"`.
     pub kind: &'static str,
-}
-
-fn kind_name(kind: ActionKind) -> &'static str {
-    match kind {
-        ActionKind::Read => "read",
-        ActionKind::Write => "write",
-        ActionKind::Generic => "generic",
-    }
 }
 
 #[cfg(test)]
@@ -622,7 +613,7 @@ mod tests {
             ]
         }
         fn actions() -> Vec<ActionDef> {
-            vec![ActionDef::write("create"), ActionDef::read("read")]
+            vec![ActionDef::create("create"), ActionDef::read("read")]
         }
         fn relationships() -> Vec<Relationship> {
             vec![Relationship {
@@ -715,7 +706,7 @@ mod tests {
         assert_eq!(author.relationships[0].destination, "post");
         assert_eq!(author.aggregates[0].kind, "count");
         let kinds: Vec<&str> = author.actions.iter().map(|a| a.kind).collect();
-        assert_eq!(kinds, vec!["write", "read"]);
+        assert_eq!(kinds, vec!["create", "read"]);
     }
 
     #[test]

@@ -1,0 +1,15 @@
+# A throwaway PostgreSQL for the petstore example. The password is for local use
+# only, and the port is bound to localhost.
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: petstore
+      POSTGRES_DB: petstore
+    ports:
+      - "127.0.0.1:55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d petstore"]
+      interval: 1s
+      timeout: 3s
+      retries: 30

@@ -9,7 +9,7 @@
 //! projects the event to a routing shape and carries it onto some transport.
 //! `emit` is the domain→others verb; `publish` is the others→outside-world verb.
 //!
-//! These are **seams, not engines**, and they sit *downstream* of the
+//! These are **traits, not engines**, and they sit *downstream* of the
 //! [`DomainEvent`] the [`Domain`](crate::Domain)
 //! produces. The domain does not know about them; a consumer's
 //! [`EventHandler`](crate::event::EventHandler) chooses to turn an emitted event
@@ -103,7 +103,7 @@ impl From<&DomainEvent> for Notification {
 /// [`EventHandler`](crate::event::EventHandler) can broadcast: a topic plus an
 /// opaque payload.
 ///
-/// This is the transport seam — deliberately dumb. The core assigns no meaning
+/// This is the transport trait — deliberately dumb. The core assigns no meaning
 /// to the topic string or the payload bytes; a consumer's implementation carries
 /// them to Redis, NATS, Postgres `LISTEN/NOTIFY`, an in-process bus, or a
 /// WebSocket hub.
@@ -154,7 +154,7 @@ impl Job {
     ///
     /// This is the absolute-time companion to [`after`](Job::after): rather than
     /// making the caller compute `target - now` by hand, the delay is derived from
-    /// the same [`Clock`](crate::Clock) seam the rest of the domain reads, so it is
+    /// the same [`Clock`](crate::Clock) trait the rest of the domain reads, so it is
     /// deterministic under a test clock. A target already in the past (or now)
     /// yields `delay_ms == 0` — runnable as soon as possible, never a negative or
     /// wrapped delay.
@@ -187,10 +187,10 @@ impl Job {
     }
 }
 
-/// Enqueues [`Job`]s for asynchronous execution — the crate's seam for
+/// Enqueues [`Job`]s for asynchronous execution — the crate's trait for
 /// **deferred and scheduled work**.
 ///
-/// The enqueue side is the seam; the **worker side — polling, running,
+/// The enqueue side is the trait; the **worker side — polling, running,
 /// retrying, dead-lettering — is entirely the consumer's**, as is the backing
 /// store (an in-memory channel, Redis, Postgres, SQS, …). A `Change`, a generic
 /// handler, or an [`EventHandler`](crate::event::EventHandler) enqueues; nothing
@@ -202,7 +202,7 @@ impl Job {
 /// [`Clock`](crate::Clock)); *when* and *how* it then runs — the timer wheel, the
 /// at-least-once redelivery, the dedup of a retried job — belong to the queue and
 /// its worker, not to `ash-domain`. Keeping the runtime out is what lets the same
-/// enqueue seam sit over an in-process channel or a durable broker unchanged.
+/// enqueue trait sit over an in-process channel or a durable broker unchanged.
 ///
 /// ```
 /// use ash_domain::publish::{Job, JobQueue};

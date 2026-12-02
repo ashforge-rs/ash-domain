@@ -6,7 +6,7 @@
 //! helpers (defaults, primary key, tenant stamp) are pure: they shape the
 //! [`Changeset`] the policies then judge.
 
-use crate::action::{ActionDef, ActionKind, ActionResult, Changeset};
+use crate::action::{ActionDef, ActionKind, ActionOutcome, Changeset};
 use crate::attribute::{AttrType, Attribute};
 use crate::context::{Context, HandlerContext, Store};
 use crate::error::{Error, Result};
@@ -20,7 +20,7 @@ use super::{Domain, find_action};
 
 impl Domain {
     /// The create pipeline: stage, authorize, run extensions, persist. Returns
-    /// the persisted raw [`Record`]. Only [`handle_action`](Domain::handle_action)
+    /// the persisted raw [`Record`]. Only [`run`](Domain::run)
     /// calls this.
     pub(super) async fn exec_create<R: Resource>(
         &self,
@@ -43,7 +43,7 @@ impl Domain {
             .create(R::NAME, &pk, cs.data.clone())
             .await?;
         trace_event!(&self.trace_gate, "persisted");
-        let mut result = ActionResult::Record(record.clone());
+        let mut result = ActionOutcome::Record(record.clone());
         self.finish_write(
             txn,
             std::slice::from_ref(&cs),
@@ -111,14 +111,14 @@ impl Domain {
             });
         }
         trace_event!(&self.trace_gate, "persisted_batch", rows = records.len());
-        let mut results: Vec<ActionResult> =
-            records.iter().cloned().map(ActionResult::Record).collect();
+        let mut results: Vec<ActionOutcome> =
+            records.iter().cloned().map(ActionOutcome::Record).collect();
         self.finish_write(txn, &staged, &mut results).await?;
         trace_event!(&self.trace_gate, "after_action");
         Ok(records)
     }
 
-    /// Refuse a batch larger than [`DomainConfig::max_batch`](crate::DomainConfig::max_batch),
+    /// Refuse a batch larger than [`DomainBuilder::max_batch`](crate::DomainBuilder::max_batch),
     /// before a single row is staged. Caller-supplied size, so this is a
     /// `Result`, never an assertion.
     fn check_batch_bound(&self, resource: &str, len: usize) -> Result<()> {
@@ -146,7 +146,7 @@ impl Domain {
         let tenant_strategy = R::tenant();
         let tenant = self.resolve_tenant(tenant_strategy.as_ref(), R::NAME, ctx.tenant())?;
 
-        let mut cs = Changeset::new(R::NAME, &def.name, ActionKind::Write, params);
+        let mut cs = Changeset::new(R::NAME, &def.name, ActionKind::Create, params);
         cs.actor = ctx.actor().cloned();
         cs.tenant = tenant.clone();
         self.stage_input(&attrs, &mut cs);
@@ -203,7 +203,7 @@ impl Domain {
 
     /// The update pipeline: fetch, tenant-check, stage, authorize, persist.
     /// Returns the merged raw [`Record`]. Only
-    /// [`handle_action`](Domain::handle_action) calls this.
+    /// [`run`](Domain::run) calls this.
     pub(super) async fn exec_update<R: Resource>(
         &self,
         ctx: &mut Context<impl Store>,
@@ -231,7 +231,7 @@ impl Domain {
             &id,
         )?;
 
-        let mut cs = Changeset::new(R::NAME, &def.name, ActionKind::Write, params);
+        let mut cs = Changeset::new(R::NAME, &def.name, ActionKind::Update, params);
         cs.actor = ctx.actor().cloned();
         cs.tenant = tenant.clone();
         cs.original = Some(original);
@@ -254,6 +254,20 @@ impl Domain {
         // Hold any acquired locks until the action ends (dropped on return/error).
         let _holds = self.run_before(&mut cs).await?;
         trace_event!(&self.trace_gate, "before_action");
+        // A row's identity is fixed: an update that would change its primary key
+        // (from the caller's input, a change, or an extension) would leave two
+        // rows claiming one key and the original unreachable.
+        if let Some(new_id) = cs.data.get(&pk)
+            && *new_id != id
+        {
+            return Err(Error::invalid_field(
+                pk.as_str(),
+                format!(
+                    "the primary key of `{}` can't be changed by an update",
+                    R::NAME
+                ),
+            ));
+        }
         // The core validates no attributes itself; run the action's registered
         // Validations here — after changes, before_action, and authorization, so
         // a denied caller never learns whether their input was valid.
@@ -305,7 +319,7 @@ impl Domain {
             }
         };
         trace_event!(&self.trace_gate, "persisted");
-        let mut result = ActionResult::Record(record.clone());
+        let mut result = ActionOutcome::Record(record.clone());
         self.finish_write(
             txn,
             std::slice::from_ref(&cs),
@@ -389,7 +403,7 @@ impl Domain {
     }
 
     /// The destroy pipeline: fetch, tenant-check, authorize, delete. Only
-    /// [`handle_action`](Domain::handle_action) calls this.
+    /// [`run`](Domain::run) calls this.
     pub(super) async fn exec_destroy<R: Resource>(
         &self,
         ctx: &mut Context<impl Store>,
@@ -416,7 +430,7 @@ impl Domain {
             &id,
         )?;
 
-        let mut cs = Changeset::new(R::NAME, &def.name, ActionKind::Write, Record::new());
+        let mut cs = Changeset::new(R::NAME, &def.name, ActionKind::Destroy, Record::new());
         cs.actor = ctx.actor().cloned();
         cs.tenant = tenant.clone();
         cs.original = Some(original);
@@ -436,7 +450,7 @@ impl Domain {
             .destroy(R::NAME, &pk, &id)
             .await?;
         trace_event!(&self.trace_gate, "persisted");
-        let mut result = ActionResult::None;
+        let mut result = ActionOutcome::Unit;
         self.finish_write(
             txn,
             std::slice::from_ref(&cs),
@@ -449,15 +463,19 @@ impl Domain {
 
     /// The generic pipeline: authorize, then run the action's handler with the
     /// context's [`Store`] available as `Some`. Returns the handler's [`Value`].
-    /// Only [`handle_action`](Domain::handle_action) calls this.
+    /// Only [`run`](Domain::run) calls this.
     pub(super) async fn exec_generic<R: Resource>(
         &self,
         ctx: &mut Context<impl Store>,
         action: &str,
         input: Record,
     ) -> Result<Value> {
-        let actions = R::actions();
-        let def = find_action(&actions, R::NAME, action, ActionKind::Generic)?;
+        let def = find_action(
+            self.actions_of(R::NAME),
+            R::NAME,
+            action,
+            ActionKind::Generic,
+        )?;
         let handler = def
             .handler
             .clone()
@@ -491,7 +509,7 @@ impl Domain {
             ctx.meta(),
             Some(store),
         );
-        let value = handler.run_ctx(&mut cs, &mut hctx).await?;
+        let value = handler.run(&mut cs, &mut hctx).await?;
         trace_event!(&self.trace_gate, "handler");
         // `complete` consumes the derived context, so it cannot be reused past
         // this run — the compiler enforces it. It also ends the shared borrows of
@@ -501,7 +519,7 @@ impl Domain {
         let scratch = hctx.complete();
         ctx.merge_scratch(scratch);
 
-        let mut result = ActionResult::Value(value.clone());
+        let mut result = ActionOutcome::Value(value.clone());
         self.run_after(&cs, &mut result).await?;
         trace_event!(&self.trace_gate, "after_action");
         Ok(value)
@@ -585,7 +603,7 @@ impl Domain {
         Ok(holds)
     }
 
-    pub(super) async fn run_after(&self, cs: &Changeset, result: &mut ActionResult) -> Result<()> {
+    pub(super) async fn run_after(&self, cs: &Changeset, result: &mut ActionOutcome) -> Result<()> {
         for ext in self.extensions.iter() {
             ext.after_action(cs, result).await?;
         }
@@ -610,7 +628,7 @@ impl Domain {
         &self,
         txn: Option<Box<dyn crate::datalayer::Transaction>>,
         staged: &[Changeset],
-        results: &mut [ActionResult],
+        results: &mut [ActionOutcome],
     ) -> Result<()> {
         debug_assert_eq!(
             staged.len(),
@@ -650,7 +668,7 @@ impl Domain {
         &self,
         txn: Option<&dyn crate::datalayer::Transaction>,
         staged: &[Changeset],
-        results: &mut [ActionResult],
+        results: &mut [ActionOutcome],
     ) -> Result<()> {
         for (cs, result) in staged.iter().zip(results.iter_mut()) {
             for ext in self.extensions.iter() {
@@ -665,35 +683,32 @@ impl Domain {
             .await
     }
 
-    /// The transactional-outbox pass: hand every registered handler each event
+    /// The transactional-outbox pass: hand every registered stager each event
     /// **before** the commit, through the transaction's own [`DataLayer`] view,
     /// so an outbox row lands atomically with the write it announces.
     ///
-    /// Skipped entirely when no handler stages — the common case pays one
-    /// boolean, not an event construction.
+    /// Skipped entirely when no stager is registered.
     async fn stage_events(
         &self,
         layer: &dyn crate::datalayer::DataLayer,
         staged: &[Changeset],
-        results: &[ActionResult],
+        results: &[ActionOutcome],
     ) -> Result<()> {
-        if !self.emitter.any_stages() {
+        if self.stagers.is_empty() {
             return Ok(());
         }
         for (cs, result) in staged.iter().zip(results.iter()) {
-            let Some(event) = self.build_event(cs, result) else {
-                continue;
-            };
-            for handler in self.emitter.handlers() {
-                handler.stage(&event, layer).await?;
+            let event = self.build_event(cs, result);
+            for stager in self.stagers.iter() {
+                stager.stage(&event, layer).await?;
             }
         }
         trace_event!(&self.trace_gate, "staged_events", rows = staged.len());
         Ok(())
     }
 
-    /// Open the write transaction, refusing the write outright when a registered
-    /// handler stages events but this store offers no transaction to stage into.
+    /// Open the write transaction, refusing the write outright when a stager is
+    /// registered but this store offers no transaction to stage into.
     ///
     /// Silently skipping the staging would leave a deployment believing its
     /// outbox is atomic when it is not — the exact silent degradation this crate
@@ -703,11 +718,11 @@ impl Domain {
         store: &dyn Store,
     ) -> Result<Option<Box<dyn crate::datalayer::Transaction>>> {
         let txn = store.begin().await?;
-        if txn.is_none() && self.emitter.any_stages() {
+        if txn.is_none() && !self.stagers.is_empty() {
             return Err(Error::Unsupported(
-                "an EventHandler stages events into the write transaction, but this Store \
-                 offers none (Store::begin returned None): either use a transactional store \
-                 or drop the staging handler"
+                "an EventStager is registered, but this Store offers no transaction to stage \
+                 into (Store::begin returned None): either use a transactional store or drop \
+                 the stager"
                     .into(),
             ));
         }
@@ -738,7 +753,7 @@ impl Domain {
     /// # Failure after commit
     ///
     /// This runs **after the write is already persisted**, and the write cannot
-    /// be rolled back — the core has no transaction seam. Delivery is therefore
+    /// be rolled back — the store has no transactions. Delivery is therefore
     /// **best-effort, in-process, and un-retried**: handlers are invoked in
     /// registration order, and the **first** one to return `Err` stops the scan
     /// (later handlers do *not* run) and propagates that error up as the action's
@@ -747,12 +762,13 @@ impl Domain {
     /// to the caller — or must not block the handlers registered after it — must
     /// swallow its own errors and return `Ok(())` (offload ret/queue/log inside
     /// the handler). See [`EventHandler`] for the full contract.
-    pub(super) async fn emit_event(&self, cs: &Changeset, result: &ActionResult) -> Result<()> {
+    pub(super) async fn emit_event(&self, cs: &Changeset, result: &ActionOutcome) -> Result<()> {
         // No registered handler means no observer; the fact still occurred, but
         // producing an event nobody receives is pure overhead, so skip building it.
-        let Some(event) = self.build_event(cs, result) else {
+        if self.emitter.handler_count() == 0 {
             return Ok(());
-        };
+        }
+        let event = self.build_event(cs, result);
         // Fan out through the shared emitter so commit-path and out-of-band
         // events deliver identically: best-effort, in-process, un-retried, and
         // the first handler `Err` stops the rest and surfaces to the caller — it
@@ -760,21 +776,19 @@ impl Domain {
         self.emitter.emit(event).await
     }
 
-    /// Build the [`DomainEvent`] for a finished action, or `None` when no
-    /// handler is registered to receive it. Shared by the post-commit emit and
-    /// the pre-commit staging pass so both describe the action identically.
-    fn build_event(&self, cs: &Changeset, result: &ActionResult) -> Option<DomainEvent> {
-        if self.emitter.handler_count() == 0 {
-            return None;
-        }
+    /// Build the [`DomainEvent`] for a finished action. Shared by the
+    /// post-commit emit and the pre-commit staging pass so both describe the
+    /// action identically. Each caller skips it when it has no one to tell:
+    /// stagers and handlers are independent.
+    fn build_event(&self, cs: &Changeset, result: &ActionOutcome) -> DomainEvent {
         let records = match (result, cs.kind) {
-            (ActionResult::Record(r), _) => vec![r.clone()],
-            (ActionResult::Records(rs), _) => rs.clone(),
+            (ActionOutcome::Record(r), _) => vec![r.clone()],
+            (ActionOutcome::Records(rs), _) => rs.clone(),
             // A delete has no result record; report the row that was removed.
-            (ActionResult::None, _) => cs.original.clone().into_iter().collect(),
+            (ActionOutcome::Unit, _) => cs.original.clone().into_iter().collect(),
             _ => Vec::new(),
         };
-        Some(DomainEvent {
+        DomainEvent {
             resource: cs.resource.clone(),
             action: cs.action.clone(),
             kind: cs.kind,
@@ -782,7 +796,7 @@ impl Domain {
             tenant: cs.tenant.clone(),
             records,
             at: self.clock.now_millis(),
-        })
+        }
     }
 }
 

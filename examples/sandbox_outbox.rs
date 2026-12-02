@@ -8,12 +8,12 @@
 //! ```
 //!
 //! [`sandbox_side_effect`](sandbox_side_effect) ends at the honest limit of a
-//! store with no transaction seam: the write *is* the commit, so a post-commit
+//! store with no transactions: the write *is* the commit, so a post-commit
 //! side effect that fails leaves a durable row nobody was told about, and
 //! "at-least-once delivery is yours (an outbox)". This example builds that
 //! outbox and holds it to the standard.
 //!
-//! The seam is [`EventHandler::stage`]: it runs **inside the still-open write
+//! The hook is [`EventStager::stage`]: it runs **inside the still-open write
 //! transaction**, so the outbox row and the row it announces commit together or
 //! not at all. [`Sandbox::transactional_context`] is what makes that path
 //! reachable — a plain [`Sandbox::context`] declines transactions, and the
@@ -33,7 +33,7 @@
 //!   floor (the process died between commit and publish, the classic loss), then
 //!   run a relay over the outbox table and recover the event anyway.
 //!
-//! Beyond the transaction seam, this example also exercises sandbox surface the
+//! Beyond transactions, this example also exercises sandbox surface the
 //! side-effect one does not: [`ManualClock`] (the domain stamps `at` from it, so
 //! `DomainEvent::at` is asserted to the millisecond), [`Sandbox::seeded`]
 //! (reproducible ids), [`EffectLog::all`] for ordering assertions the `expect_*`
@@ -43,10 +43,10 @@
 use std::sync::Arc;
 
 use ash_domain::attribute::Attribute;
-use ash_domain::sandbox::{Effect, EffectLog, Sandbox, TransactionalSpyStore};
+use ash_domain::sandbox::{Effect, EffectLog, Sandbox, SeededIdGenerator, TransactionalSpyStore};
 use ash_domain::{
-    ActionDef, ActionInput, Context, DataLayer, Domain, DomainConfig, DomainContext, DomainEvent,
-    Error, EventHandler, Query, Record, Resource, Result, Value, erase, expect_none, expect_one,
+    ActionDef, ActionInput, Context, DataLayer, Domain, DomainEvent, Error, EventHandler,
+    EventStager, Query, Record, Resource, Result, Value, expect_none, expect_one,
 };
 use async_trait::async_trait;
 
@@ -69,7 +69,7 @@ impl Resource for Order {
     }
 
     fn actions() -> Vec<ActionDef> {
-        vec![ActionDef::write("create")]
+        vec![ActionDef::create("create")]
     }
 }
 
@@ -95,7 +95,7 @@ impl Resource for Outbox {
     }
 
     fn actions() -> Vec<ActionDef> {
-        vec![ActionDef::write("create")]
+        vec![ActionDef::create("create")]
     }
 }
 
@@ -131,10 +131,15 @@ impl EventHandler for OutboxHandler {
         );
         Ok(())
     }
+}
 
-    /// The seam that closes the gap: called *before* the commit, with the
-    /// transaction's own [`DataLayer`] view. An `Err` here rolls the write back,
-    /// so there is never a row standing with no event to announce it.
+/// The hook that closes the gap: called *before* the commit, with the
+/// transaction's own [`DataLayer`] view. An `Err` here rolls the write back, so
+/// there is never a row standing with no event to announce it. Registering a
+/// stager is also what lets the domain refuse, loudly, to run against a store
+/// with no transaction to join.
+#[async_trait]
+impl EventStager for OutboxHandler {
     async fn stage(&self, event: &DomainEvent, txn: &dyn DataLayer) -> Result<()> {
         // The affected row is the payload. A create always produces one; anything
         // else is a real error, surfaced — never a silently-empty outbox row.
@@ -146,43 +151,41 @@ impl EventHandler for OutboxHandler {
             .cloned()
             .ok_or_else(|| Error::invalid("staged record has no id"))?;
 
-        let mut row = Record::new();
         // A relay reads rows back by id; reusing the order's id keys the outbox
-        // row to the write it announces, and makes the pairing assertable.
-        row.insert("id", id.clone());
-        row.insert("resource", event.resource.clone());
-        row.insert("action", event.action.clone());
-        // The payload a relay republishes. A real outbox would serialize the
-        // whole record; one field keeps the example's log readable.
-        row.insert("payload", record.get("sku").cloned().unwrap_or(Value::Null));
-        row.insert("at", event.at);
+        // row to the write it announces, and makes the pairing assertable. The
+        // payload is what a relay republishes — a real outbox would serialize
+        // the whole record; one field keeps the example's log readable.
+        let row = ash_domain::record! {
+            id: id.clone(),
+            resource: event.resource.clone(),
+            action: event.action.clone(),
+            payload: record.get("sku").cloned(),
+            at: event.at,
+        };
         txn.create("outbox", "id", row).await?;
         Ok(())
-    }
-
-    /// Declaring the dependency. This flag is what lets the domain refuse,
-    /// loudly, to run against a store with no transaction to join.
-    fn stages(&self) -> bool {
-        true
     }
 }
 
 /// A domain over both resources, wired with the outbox handler. `publish`
 /// controls whether the post-commit half runs at all.
 fn outbox_domain(sb: &Sandbox, publish: bool) -> Domain {
-    Domain::new(
-        DomainConfig {
-            resources: vec![erase::<Order>(), erase::<Outbox>()],
-            // Replaces the sandbox's default RecordingHandler: this scenario is
-            // about *this* handler's two halves, not the generic event record.
-            event_handlers: vec![Arc::new(OutboxHandler {
-                log: sb.effects.clone(),
-                publish,
-            })],
-            ..sb.config()
-        },
-        DomainContext::new(),
-    )
+    // Not `sb.builder()`: that also installs the sandbox's RecordingHandler,
+    // and this scenario is about *this* handler's two halves, not the generic
+    // event record. So wire the sandbox's clock and ids by hand.
+    let outbox = Arc::new(OutboxHandler {
+        log: sb.effects.clone(),
+        publish,
+    });
+    Domain::builder()
+        .clock(sb.clock.clone())
+        .id_generator(SeededIdGenerator::new(0))
+        .permissive()
+        .register::<Order>()
+        .register::<Outbox>()
+        .event_handler(outbox.clone()) // publishes after the commit
+        .event_stager(outbox) // writes the outbox row before it
+        .build()
 }
 
 /// Place one order, returning its id.
@@ -191,10 +194,9 @@ async fn place_order(
     ctx: &mut Context<impl ash_domain::Store>,
     sku: &str,
 ) -> Result<Value> {
-    let mut params = Record::new();
-    params.insert("sku", sku);
+    let params = ash_domain::record! { sku: sku };
     let order = domain
-        .handle_action::<Order>(ctx, "create", ActionInput::create_record(params))
+        .run::<Order>(ctx, "create", ActionInput::create(params))
         .await?
         .into_record()?;
     order

@@ -1,10 +1,11 @@
 //! A reusable **conformance check** for [`DataLayer`] implementations.
 //!
 //! The [`DataLayer`] contract has load-bearing points that are stated in prose
-//! but exercised nowhere a layer author can reach: the reserved key-set param
-//! ([`reserved::IN`](crate::query::reserved::IN)) **must** be honoured — on the
-//! primary key *and* on plain attributes — or every relationship load silently
-//! breaks; [`Query::limit`] **must** bound what comes back, or the domain's row
+//! but exercised nowhere a layer author can reach: the [`Filter`] **must** be
+//! applied with its documented semantics — comparisons, `in` on the primary
+//! key *and* on plain attributes, null checks, `and` / `or` / `not` — or
+//! relationship loads and tenant isolation silently break; [`Query::limit`]
+//! **must** bound what comes back, or the domain's row
 //! ceiling turns into a wall of errors; a bare read returns the resource's rows;
 //! an empty key set matches nothing; update merges and persists; destroy is
 //! idempotent. This module
@@ -17,26 +18,26 @@
 //! The check **writes to the layer** (it creates, updates, and destroys a
 //! fixed handful of rows whose primary keys are prefixed `__ash-conf-`), and
 //! its key-set assertions are exact, so give it an **empty scratch resource**
-//! — for a SQL layer, an empty table with a string primary key and one string
+//! — for a SQL layer, an empty table with a string primary key, one string
 //! column (named `label` unless renamed via
-//! [`attribute`](Conformance::attribute)). It is a test-support facility, not
-//! a runtime one.
+//! [`attribute`](Conformance::attribute)), and an integer column
+//! `__ash_conf_version` with a default, which the conditional-write check
+//! writes (a layer that declines `update_versioned` still needs it, because the
+//! check first sets it through `update`). It is a test-support facility, not a
+//! runtime one. `examples/todo_sqlite.rs` in the repository runs it against a
+//! SQLite layer.
 //!
 //! [`check_store`](Conformance::check_store) is the second half, for a
 //! [`Store`]: transactions live there, not on [`DataLayer`], and declining them
 //! is legal — a store whose [`begin`](Store::begin) returns `None` is
 //! conformant and the report names that rather than failing.
 //!
-//! What it deliberately does **not** check: tenancy and any layer-private param
-//! convention (those are yours — the core attaches no semantics to them).
-//! Tenancy is not an omission that could be fixed here: under the
-//! [`Attribute`](crate::TenantStrategy::Attribute) strategy the discriminator is
-//! an ordinary param the domain folds in, and under
-//! [`Layer`](crate::TenantStrategy::Layer) the write path passes no tenant at
-//! all — a partitioning store is bound to its tenant. So there is no way to
-//! *seed* two tenants' rows through this trait, and a check that cannot seed
-//! cannot assert isolation. Test partitioning against your own store, where the
-//! binding is visible.
+//! Tenant isolation under the [`Attribute`](crate::TenantStrategy::Attribute)
+//! strategy is an ordinary equality predicate in the filter, so the filter
+//! checks cover it. Under [`Layer`](crate::TenantStrategy::Layer) the write path
+//! passes no tenant at all — a partitioning store is bound to its tenant — so
+//! there is no way to seed two tenants' rows through this trait. Test
+//! partitioning against your own store, where the binding is visible.
 //!
 //! ```
 //! use ash_domain::datalayer::conformance::Conformance;
@@ -56,6 +57,7 @@ use std::fmt;
 use super::{DataLayer, Transaction};
 use crate::context::Store;
 use crate::error::Error;
+use crate::filter::Filter;
 use crate::query::{Cursor, Query};
 use crate::value::{Record, Value, value_key};
 
@@ -174,6 +176,7 @@ impl Conformance {
             self.check_sort(layer, &mut report).await;
             self.check_conditional_write(layer, &mut report).await;
             self.check_key_sets(layer, &mut report).await;
+            self.check_filters(layer, &mut report).await;
             self.check_absent_get(layer, &mut report).await;
             self.check_batch_create(layer, &mut report).await;
             self.check_update(layer, &mut report).await;
@@ -194,8 +197,8 @@ impl Conformance {
     /// What a store that *does* offer one must uphold:
     ///
     /// * a committed write is visible through the bare layer afterwards;
-    /// * a rolled-back write is not — this is the guarantee the whole seam
-    ///   exists for, and the one the domain relies on to undo a write whose
+    /// * a rolled-back write is not — this is the guarantee transactions
+    ///   exist for, and the one the domain relies on to undo a write whose
     ///   `after_action` or event staging failed;
     /// * an uncommitted write is not visible through the bare layer, since a
     ///   write that is already durable cannot be rolled back.
@@ -549,7 +552,7 @@ impl Conformance {
             )),
             Ok(row) => Err(format!(
                 "a stale-version update was applied instead of refused: {row:?} — this is the \
-                 lost update the seam exists to prevent"
+                 lost update versioning exists to prevent"
             )),
         };
         report.record("refuses-a-stale-conditional-write", result);
@@ -686,7 +689,7 @@ impl Conformance {
         report.record("honours-offset-before-limit", paged_result);
     }
 
-    /// An empty param bag returns the resource's rows (at least the seeded ones).
+    /// An unfiltered read returns the resource's rows (at least the seeded ones).
     async fn check_bare_read(&self, layer: &dyn DataLayer, report: &mut ConformanceReport) {
         let result = match layer.read(&Query::new(self.resource.as_str())).await {
             Ok(rows) => {
@@ -700,7 +703,7 @@ impl Conformance {
                     Ok(())
                 } else {
                     Err(format!(
-                        "an empty param bag must return the resource's rows; missing {missing:?}"
+                        "an unfiltered read must return the resource's rows; missing {missing:?}"
                     ))
                 }
             }
@@ -709,8 +712,8 @@ impl Conformance {
         report.record("bare-read-returns-rows", result);
     }
 
-    /// The reserved key-set param, in the three shapes relationship loading
-    /// depends on: on the primary key, on a plain attribute, and empty.
+    /// The `in` filter, in the three shapes relationship loading depends on: on
+    /// the primary key, on a plain attribute, and empty.
     async fn check_key_sets(&self, layer: &dyn DataLayer, report: &mut ConformanceReport) {
         // On the primary key: how the executor fetches related rows by id.
         let query = Query::key_set(
@@ -741,6 +744,37 @@ impl Conformance {
             "key-set-empty-matches-nothing",
             self.expect_ids(layer, &query, &[]).await,
         );
+    }
+
+    /// The rest of the filter: comparisons, null checks and the connectives,
+    /// over the seeded rows (`a` and `b` labelled `"one"`, `c` labelled `"two"`).
+    async fn check_filters(&self, layer: &dyn DataLayer, report: &mut ConformanceReport) {
+        let [a, b, c] = IDS;
+        let label = self.attribute.as_str();
+        let one = || Filter::eq(label, LABELS[0]);
+        let cases: [(&'static str, Filter, &[&str]); 9] = [
+            ("filter-eq", one(), &[a, b]),
+            ("filter-ne", Filter::ne(label, LABELS[0]), &[c]),
+            ("filter-gt", Filter::gt(label, LABELS[0]), &[c]),
+            ("filter-lte", Filter::lte(label, LABELS[0]), &[a, b]),
+            (
+                "filter-and",
+                one().and(Filter::ne(self.pk.as_str(), a)),
+                &[b],
+            ),
+            (
+                "filter-or",
+                Filter::eq(label, LABELS[2]).or(Filter::eq(self.pk.as_str(), a)),
+                &[a, c],
+            ),
+            ("filter-not", one().not(), &[c]),
+            ("filter-is-null", Filter::is_null(label), &[]),
+            ("filter-not-null", Filter::is_null(label).not(), &[a, b, c]),
+        ];
+        for (check, filter, expected) in cases {
+            let query = Query::new(self.resource.as_str()).filter(filter);
+            report.record(check, self.expect_ids(layer, &query, expected).await);
+        }
     }
 
     /// Update returns the merged row (primary key intact) and persists it.

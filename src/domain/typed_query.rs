@@ -26,7 +26,7 @@ impl Domain {
     /// flow is *authorize → run the query → redact*:
     ///
     /// 1. the result resource's operation-level
-    ///    [`authorize_read`](crate::Policy::authorize_read) must admit under
+    ///    read [operation check](crate::PolicyCheck::Operation) must admit under
     ///    default-deny (a denial is [`Error::Forbidden`], never surfacing the
     ///    rows), authorized under [`TypedQuery::action`](crate::query_type::TypedQuery::action)
     ///    or, by default, the resource's first declared read action;
@@ -60,7 +60,7 @@ impl Domain {
     /// Like [`query`](Domain::query), but also returns the [`ReadReport`] naming
     /// every attribute an attribute-read policy redacted on the result rows, so the
     /// caller can hide, mask, or annotate the nulled fields itself — the typed-query
-    /// analogue of [`read_authorized`](Domain::read_authorized).
+    /// analogue of [`ReadRequest::with_report`](crate::ReadRequest::with_report).
     pub async fn query_authorized<Q, B>(
         &self,
         ctx: &Context<B>,

@@ -6,7 +6,7 @@
 //! [`EventHandler`]. It is a **fact**, produced whether or not anyone is
 //! listening and independent of what a consumer does with it.
 //!
-//! This is the root seam for reacting to state changes. The core produces the
+//! This is the root trait for reacting to state changes. The core produces the
 //! event and ships **no** sink of its own — no message broker, no audit store,
 //! no job runner. A consumer implements [`EventHandler`] over their own
 //! infrastructure and decides, per event, what it becomes:
@@ -23,8 +23,8 @@
 //!
 //! Delivery is **post-commit and best-effort** by default: the write already
 //! stands when a handler runs, so a crash between the two loses the event. A
-//! handler that cannot afford that implements [`EventHandler::stage`] instead —
-//! the transactional-outbox seam, where the event is written *inside the write's
+//! handler that cannot afford that implements [`EventStager::stage`] instead —
+//! the transactional-outbox hook, where the event is written *inside the write's
 //! own transaction* through the [`DataLayer`] handed to it, and a relay the
 //! consumer owns publishes from that table afterwards. The core gains no outbox
 //! table, no relay, and no delivery machinery: it only offers the transaction it
@@ -131,7 +131,7 @@ impl DomainEvent {
 /// # Delivery contract — best-effort, after the fact
 ///
 /// A handler runs **after the action has already committed** to storage, and the
-/// write **cannot be rolled back** (the core has no transaction seam). Handlers
+/// write **cannot be rolled back** (when the store has no transactions). Handlers
 /// are invoked in registration order; the **first** one to return `Err` stops
 /// the scan — **later handlers do not run** — and its error propagates as the
 /// action's result. So a `create`/`update`/`destroy`/`run` call can return `Err`
@@ -166,50 +166,38 @@ pub trait EventHandler: Send + Sync {
     ///
     /// Post-commit, in-process, un-retried, best-effort — the write already
     /// stands when this runs, and returning `Err` does not undo it. For delivery
-    /// that cannot be lost, see [`stage`](EventHandler::stage).
+    /// that cannot be lost, see [`EventStager`].
     async fn handle(&self, event: &DomainEvent) -> Result<()>;
+}
 
-    /// Record `event` **inside the still-open write transaction**, before the
-    /// commit — the transactional-outbox seam.
-    ///
-    /// This is the answer to the one atomicity gap the core otherwise leaves
-    /// open: [`handle`](EventHandler::handle) runs after the commit, so a
-    /// process that dies in between commits the row and loses the event. A
-    /// handler that instead writes the event into an outbox *table* through the
-    /// `txn` handed here commits the row and the event together — atomically,
-    /// because it is literally the same transaction — and a relay process it
-    /// owns publishes from that table afterwards.
-    ///
-    /// `txn` is the transaction's own [`DataLayer`] view, so an outbox row is
-    /// written with the ordinary
-    /// [`create`](DataLayer::create) the layer already implements — the core
-    /// gains no outbox schema, no relay, and no delivery machinery. What the
-    /// event becomes is entirely the consumer's, exactly as with `handle`.
-    ///
-    /// Returning `Err` **rolls the write back**: staging runs before the commit,
-    /// so a failure here means the action did not happen, rather than a row
-    /// standing with no event to announce it.
-    ///
-    /// The default does nothing. A handler that overrides it must also return
-    /// `true` from [`stages`](EventHandler::stages) — that flag is what lets the
-    /// domain refuse, loudly, to run against a store with no transaction to join
-    /// rather than silently skipping the staging the deployment asked for.
-    async fn stage(&self, event: &DomainEvent, txn: &dyn DataLayer) -> Result<()> {
-        let _ = (event, txn);
-        Ok(())
-    }
-
-    /// Whether this handler stages events into the write transaction (see
-    /// [`stage`](EventHandler::stage)). Default `false`.
-    ///
-    /// A handler that returns `true` is declaring that its delivery guarantee
-    /// depends on a transaction. If the [`Store`](crate::Store) in use offers
-    /// none, the domain fails the write with
-    /// [`Error::Unsupported`](crate::Error::Unsupported) instead of quietly
-    /// giving the handler weaker guarantees than it asked for.
-    fn stages(&self) -> bool {
-        false
-    }
+/// Records an event **inside the still-open write transaction**, before the
+/// commit — the transactional-outbox hook. Register one with
+/// [`DomainBuilder::event_stager`](crate::DomainBuilder::event_stager).
+///
+/// This is the answer to the one atomicity gap the core otherwise leaves open:
+/// [`EventHandler::handle`] runs after the commit, so a process that dies in
+/// between commits the row and loses the event. A stager that instead writes
+/// the event into an outbox *table* through the `txn` handed here commits the
+/// row and the event together — atomically, because it is literally the same
+/// transaction — and a relay process it owns publishes from that table
+/// afterwards.
+///
+/// `txn` is the transaction's own [`DataLayer`] view, so an outbox row is
+/// written with the ordinary [`create`](DataLayer::create) the layer already
+/// implements — the core gains no outbox schema, no relay, and no delivery
+/// machinery.
+///
+/// Returning `Err` **rolls the write back**: staging runs before the commit, so
+/// a failure here means the action did not happen, rather than a row standing
+/// with no event to announce it.
+///
+/// A domain with a stager **refuses to write** through a [`Store`](crate::Store)
+/// that offers no transaction ([`Error::Unsupported`](crate::Error::Unsupported)),
+/// rather than silently skipping the staging the deployment asked for.
+#[async_trait]
+pub trait EventStager: Send + Sync {
+    /// Stage `event` through the open write transaction `txn`.
+    async fn stage(&self, event: &DomainEvent, txn: &dyn DataLayer) -> Result<()>;
 }
 
 /// A cheap, cloneable handle for emitting [`DomainEvent`]s **out of band** — from
@@ -299,19 +287,6 @@ impl Emitter {
     /// How many [`EventHandler`]s this emitter fans out to.
     pub fn handler_count(&self) -> usize {
         self.handlers.len()
-    }
-
-    /// Every registered handler, in registration order. The
-    /// [`Domain`](crate::Domain) walks these to run the pre-commit
-    /// [`stage`](EventHandler::stage) pass.
-    pub fn handlers(&self) -> &[Arc<dyn EventHandler>] {
-        &self.handlers
-    }
-
-    /// Whether any registered handler stages events into the write transaction
-    /// (see [`EventHandler::stages`]).
-    pub fn any_stages(&self) -> bool {
-        self.handlers.iter().any(|h| h.stages())
     }
 }
 

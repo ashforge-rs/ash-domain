@@ -2,7 +2,7 @@
 //! [`DomainWorker`] adapter.
 //!
 //! `ash-domain` models *what an action is* — resources, authorization,
-//! redaction, the typed-query seam — and ships **no runtime**: it never spawns a
+//! redaction, typed queries — and ships **no runtime**: it never spawns a
 //! task and owns no process lifecycle. `ash-flare` is the missing half: an
 //! OTP-style supervisor that owns tasks and restarts them under a policy. This
 //! module is the bridge — a [`Worker`](ash_flare::Worker) that owns a
@@ -65,13 +65,13 @@
 //!
 //! ```no_run
 //! use std::sync::Arc;
-//! use ash_domain::{Domain, DomainConfig, DomainContext};
+//! use ash_domain::{Domain};
 //! use ash_domain::flare::{DomainWorker, CloseSignal};
 //! use ash_flare::{SupervisorSpec, SupervisorHandle, RestartPolicy};
 //!
 //! # async fn serve_one_request(_d: &Domain) -> ash_domain::Result<()> { Ok(()) }
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let domain = Domain::new(DomainConfig::default(), DomainContext::new());
+//! let domain = Domain::builder().build();
 //!
 //! // The serve closure: called with the live domain and a shutdown signal.
 //! // It owns whatever "serving" means for you; return when the signal fires.
@@ -363,7 +363,7 @@ impl ash_flare::Worker for DomainWorker {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
 
-        // Release clients (pools, producers, sockets) via the Closable seam.
+        // Release clients (pools, producers, sockets) via the Closable trait.
         // Idempotent; safe if `run` already returned and nothing is in flight.
         self.close_once().await
     }
@@ -372,7 +372,8 @@ impl ash_flare::Worker for DomainWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DomainConfig, DomainContext};
+    use crate::DomainContext;
+    use crate::domain::DomainConfig;
     use std::sync::atomic::AtomicUsize;
 
     fn test_domain() -> Domain {

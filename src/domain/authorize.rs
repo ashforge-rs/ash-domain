@@ -14,7 +14,7 @@ use crate::query::Query;
 use crate::resource::Resource;
 use crate::value::{Record, Value};
 
-use super::{Domain, find_action};
+use super::{Domain, find_action, find_action_any};
 
 impl Domain {
     /// The domain's policy set (introspection). Use [`policy_tree`](Domain::policy_tree)
@@ -52,8 +52,13 @@ impl Domain {
         params: Record,
     ) -> Result<Explanation> {
         self.ensure_registered(R::NAME)?;
-        let actions = R::actions();
-        let def = find_action(&actions, R::NAME, action, ActionKind::Write)?;
+        let def = find_action_any(self.actions_of(R::NAME), R::NAME, action)?;
+        if !def.kind.is_write() {
+            return Err(Error::UnknownAction {
+                resource: R::NAME.to_string(),
+                action: action.to_string(),
+            });
+        }
         let attrs = R::attributes();
 
         let tenant_strategy = R::tenant();
@@ -61,7 +66,7 @@ impl Domain {
 
         // Build the authorization input exactly as the write path does, minus the
         // consumer `Change` hooks (which may have side effects) — pure staging only.
-        let mut cs = Changeset::new(R::NAME, &def.name, ActionKind::Write, params);
+        let mut cs = Changeset::new(R::NAME, &def.name, def.kind, params);
         cs.actor = ctx.actor().cloned();
         cs.tenant = tenant.clone();
         self.stage_input(&attrs, &mut cs);
@@ -83,8 +88,7 @@ impl Domain {
         mut query: Query,
     ) -> Result<Explanation> {
         self.ensure_registered(R::NAME)?;
-        let actions = R::actions();
-        let _def = find_action(&actions, R::NAME, action, ActionKind::Read)?;
+        let _def = find_action(self.actions_of(R::NAME), R::NAME, action, ActionKind::Read)?;
         query.resource = R::NAME.to_string();
 
         let tenant_strategy = R::tenant();
@@ -138,13 +142,7 @@ impl Domain {
             }
             let decision = self
                 .policies
-                .authorize_attribute_write(
-                    &cs.resource,
-                    &cs.action,
-                    &attr.name,
-                    cs,
-                    cs.actor.as_ref(),
-                )
+                .authorize_attribute_write(&attr.name, cs)
                 .await;
             if let Err(e) = decision_to_result(decision) {
                 self.notify_denied(&cs.resource, &cs.action, cs.actor.as_ref(), &e)
@@ -251,11 +249,11 @@ impl Domain {
 
     /// Authorize destination `rows` produced while loading a relationship, so a
     /// loaded relation is gated exactly like a top-level read of that resource:
-    /// the operation-level [`authorize_read`](PolicySet::authorize_read) must
+    /// the read operation check must
     /// allow it (a denial fails the whole load), then attribute policies redact
     /// forbidden fields in place.
     ///
-    /// `query` is the key-set read the loader ran (its `reserved::IN` param over
+    /// `query` is the key-set read the loader ran (an `in` filter over
     /// the join key), passed to read policies so a row-scoping policy sees the
     /// same shape it would for a direct read. The per-row redaction report is
     /// dropped here — the [`Loaded`](crate::resource::Loaded) tree carries no
@@ -290,8 +288,7 @@ impl Domain {
 /// succeeds, `Forbid` becomes [`Error::Forbidden`], and a client `Error` becomes
 /// the distinct [`Error::PolicyError`] (fail-closed authorization outage).
 ///
-/// [`PolicySet::authorize_write`]/[`authorize_read`](PolicySet::authorize_read)
-/// always resolve a bare [`Decision::NotApplicable`] to the set default before
+/// The operation gate always resolves a bare [`Decision::NotApplicable`] to the set default before
 /// returning, so it should not reach here; treat it as fail-closed deny in case
 /// a future caller passes an unresolved decision.
 pub(super) fn decision_to_result(decision: Decision) -> Result<()> {

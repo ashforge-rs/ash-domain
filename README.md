@@ -6,16 +6,15 @@
 
 **Model your domain, derive the rest.**
 
-`ash-domain` is a declarative, resource-oriented application core for Rust. You
-declare a **resource** once — its attributes, relationships, and actions —
-register it in a **`Domain`**, and run actions through a per-request
-**`Context<B>`**.
+`ash-domain` is the core of a Rust application, built around **resources**.
+Declare a resource once, as a struct, together with its actions, validations
+and access rules. `ash-domain` then runs every create, read, update and delete
+through the same pipeline: authorization first, then your behaviour, then
+storage.
 
-Everything else — storage, authorization, side effects, time, id generation — is a
-pluggable **seam** behind an object-safe, `Send + Sync` trait. The core defines
-*what* each thing is and *how* it is requested; it ships almost no engine (one
-in-memory data layer, a system clock, a UUID generator). You extend it by
-implementing a trait on your own type.
+Storage, authorization, events, time and ids are all traits you can replace.
+The crate ships an in-memory store, a system clock and a UUID generator, so it
+runs out of the box; you plug in your database by implementing one trait.
 
 > **Disclaimer:** this repository contains AI-generated code.
 
@@ -26,87 +25,94 @@ cargo add ash-domain
 ```rust
 use std::sync::Arc;
 
+use ash_domain::action::Changeset;
 use ash_domain::datalayer::memory::InMemoryDataLayer;
-use ash_domain::{Context, Domain, Query, Record, Resource, Result};
+use ash_domain::{Context, Domain, Error, Resource, Result, Value, filter, record};
 
 #[derive(Resource, Default, Debug)]
-#[resource(name = "note")]
-struct Note {
+#[action(create, name = "create", validate = has_title)]
+struct Todo {
     #[attribute(primary_key)]
-    id: Option<String>,
+    id: String,
     title: String,
+    #[attribute(default = false)]
+    done: bool,
+}
+
+#[ash_domain::validation]
+async fn has_title(cs: &Changeset) -> Result<()> {
+    match cs.attribute("title").and_then(Value::as_str) {
+        Some(t) if !t.trim().is_empty() => Ok(()),
+        _ => Err(Error::invalid_field("title", "a todo needs a title")),
+    }
 }
 
 async fn run() -> Result<()> {
-    // Default-deny is the default; this domain is gated elsewhere, so it says so.
-    let domain = Domain::builder().register::<Note>().permissive().build();
+    // Authorization is default-deny; `permissive()` opts out for this example.
+    let domain = Domain::builder().register::<Todo>().permissive().build();
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 
-    let note = Note::create(&domain, &mut ctx, Record::from_iter([("title", "buy milk")])).await?;
-    let all = Note::read(&domain, &mut ctx, Query::new("note")).await?;
+    domain
+        .create::<Todo>(&mut ctx, record! { title: "buy milk" })
+        .await?;
+    let open: Vec<Todo> = domain
+        .read::<Todo>(&ctx)
+        .filter(filter!(Todo: !done))
+        .await?;
 
-    println!("{} of {} notes", note.title, all.len());
+    println!("{} open todo(s)", open.len());
     Ok(())
 }
 ```
 
-[ARCHITECTURE.md](ARCHITECTURE.md) describes the design: the layered view, the
-per-path execution diagrams, the context model, and the typed-query seam.
-
-## Three convictions
-
-**The context is a generic you build.** `Context<B>` carries a backend `B` of your
-choosing, and `B`'s trait impls decide what the context can do. A store-less
-`Context<()>` has no CRUD methods — the compiler removes them, rather than a
-runtime error rejecting them.
-
-**Fail closed, always.** Authorization runs **first** on every path, before
-anything observable: no extension hook, no lock, no validation report, no
-storage. It is default-deny with admit-on-affirmative — an operation is forbidden
-unless some policy affirmatively allows it, any matching policy may veto, and
-running open takes an explicit `PolicySet::permissive()`. A policy-backend
-failure is a distinct `PolicyError`, never quietly a denial.
-
-**Degradation is explicit, never silent.** Every read is bounded; a result set
-past the ceiling is *refused*, not truncated. A layer that overruns a bound is
-reported, not trusted. An unbounded read, a cross-tenant read, an in-memory
-fallback: each is opt-in and visible, never something you default into.
+**Next:** [QUICKSTART.md](QUICKSTART.md) builds a complete service step by step:
+CRUD, filtering, behaviour, authorization, multitenancy, and a real database.
+[ARCHITECTURE.md](ARCHITECTURE.md) explains how the pipeline works.
 
 ## What you get
 
 | | |
 |---|---|
-| **Resources** | attributes, relationships, aggregates, computed fields, embedded resources — declared once, as types |
-| **Actions** | `Read` / `Create` / `Update` / `Destroy` / `Generic`, driven through one uniform pipeline |
-| **Pipeline** | composable `Preparation` · `Change` · `Validation` · `GenericHandler` steps |
-| **Authorization** | scoped policies gating operations, attribute reads (redaction) and attribute writes, with a side-effect-free dry run |
-| **Multi-tenancy** | tenant-scoped by default, cross-tenant access opt-in and marked |
-| **Batch writes** | per-row pipeline, batched persist, bounded — one denied row persists none |
-| **Transactions** | optional `Store::begin`; the write and its `after_action` roll back together |
-| **Outbox** | `EventHandler::stage` writes the event inside the write's own transaction |
-| **Schema export** | the validated registry as data, and as a JSON Schema document |
-| **Observability** | a `Metrics` seam, `tracing` instrumentation, and a deterministic side-effect sandbox for tests |
+| **Resources** | a struct with `#[derive(Resource)]`: attributes, relationships, aggregates, computed fields, embedded values |
+| **Actions** | `create` / `read` / `update` / `destroy` out of the box, plus your own; run with `domain.create::<R>(…)`, `domain.read::<R>(…)`, or `domain.run::<R>("name", …)` |
+| **Behaviour** | validations, changes, read preparations and generic handlers, written as plain functions and attached with `#[action(…)]` |
+| **Queries** | `filter!(Todo: !done && priority >= 3)`, checked at compile time; sorting, keyset and offset paging, relationship loads |
+| **Authorization** | default-deny policies at domain, resource, action or attribute scope; field-level redaction; dry runs with `explain_*` |
+| **Multitenancy** | rows stamped and scoped per tenant, including relationship loads and aggregates; cross-tenant reads are opt-in |
+| **Integrity** | optimistic concurrency (`#[attribute(version)]`), transactions, a transactional outbox, bounded batch writes |
+| **Tooling** | schema export (including JSON Schema), metrics, `tracing` spans, and a deterministic sandbox for testing side effects |
 
-## Seams
+## Defaults that fail safe
 
-Each is an object-safe trait you implement on your own type. The core ships the
-minimum needed to run and test.
+- **Authorization runs first and denies by default.** An action is forbidden
+  unless a policy allows it, before any validation, hook or storage access.
+  Running open takes an explicit `.permissive()`.
+- **Nothing degrades silently.** A read with no limit that would return more
+  than the row ceiling is refused, not truncated. A data layer that returns too
+  many rows, or rows from another tenant, fails the read.
+- **Mistakes surface early.** Misspelled fields in `filter!`, steps attached to
+  actions that never run them, and inconsistent relationships fail at compile
+  time or when the domain is built, not on some later request.
 
-| Seam | What it is | Shipped |
+## Extension points
+
+Each is a trait you implement on your own type.
+
+| Trait | What it is | Shipped |
 |---|---|---|
-| `DataLayer` | persistence — CRUD over `Record`s, plus optional aggregate push-down and batch persist | in-memory |
-| `Store` | the context's backend; optionally hands out a `Transaction` | any `Arc<dyn DataLayer>` |
-| `Policy` / `PolicySet` | authorization and redaction | `Admit`, `Deny` |
-| `Extension` | trusted, deployment-installed hooks around every action | fsm, audit, lock (opt-in) |
-| `EventHandler` | what a committed action becomes | — |
-| `Publisher` / `JobQueue` | consumer-side transports for events and deferred work | — |
+| `DataLayer` | storage: CRUD over records, applying the query's filter, order and bounds | in-memory |
+| `Store` | the context's backend; optionally opens a `Transaction` | any `Arc<impl DataLayer>` |
+| `Policy` | one `authorize(&PolicyRequest) -> Decision` method | `Admit`, `Deny` |
+| `Change` / `Validation` / `Preparation` / `GenericHandler` | pipeline steps (or write them with `#[ash_domain::change]` and friends) | — |
+| `Extension` | hooks around every action, installed by the deployment | fsm, audit, lock (opt-in) |
+| `EventHandler` / `EventStager` | what a committed action becomes; the transactional outbox | — |
 | `Clock` / `IdGenerator` | time and identity | system clock, UUIDv4 |
 | `Metrics` | one sample per action | — |
-| `TypedQuery` | a read whose result is a shape of your own | — |
+| `TypedQuery` | a read that returns a shape of your own | — |
 
-Writing a `DataLayer`? `datalayer::conformance` turns the trait's prose contract
-into a runnable check — key-sets, the row bound, batch persist, and, through
-`check_store`, commit and rollback.
+Writing a `DataLayer`? `datalayer::conformance` checks it against the contract:
+filters, bounds, ordering, batch writes, and (through `check_store`) commit and
+rollback.
 
 ## Cargo features
 

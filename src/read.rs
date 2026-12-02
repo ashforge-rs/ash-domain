@@ -9,7 +9,7 @@
 //!   policy-redacted attribute is returned with the rows.
 //!
 //! Neither axis touches the row bound: every shape runs under the domain's
-//! [`max_rows`](crate::DomainConfig::max_rows) ceiling unless the request states
+//! [`max_rows`](crate::DomainBuilder::max_rows) ceiling unless the request states
 //! its own with [`limit`](ReadRequest::limit).
 //!
 //! [`ReadRequest`] tracks both axes in its *type*, so the requested combination
@@ -40,8 +40,9 @@ use std::pin::Pin;
 use crate::context::{Context, Store};
 use crate::domain::Domain;
 use crate::error::{Error, Result};
+use crate::filter::Filter;
 use crate::policy::{AuthorizedOne, AuthorizedRead, Explanation};
-use crate::query::{Query, in_param};
+use crate::query::Query;
 use crate::resource::{Loaded, Resource};
 use crate::value::{FromRecord, IntoRecord, Record, Value};
 
@@ -67,6 +68,7 @@ pub struct ReadRequest<'a, R: Resource, B: Store, L = NoLoad, P = NoReport> {
     domain: &'a Domain,
     ctx: &'a Context<B>,
     action: Option<String>,
+    filter: Option<Filter>,
     params: Record,
     load: Vec<String>,
     limit: Option<u32>,
@@ -103,7 +105,7 @@ impl Domain {
     /// [`into_future`](IntoFuture::into_future)).
     ///
     /// ```
-    /// # use ash_domain::{Domain, Context, Resource, Attribute, ActionDef, Record};
+    /// # use ash_domain::{Domain, Context, Resource, Attribute, ActionDef, Record, Filter};
     /// # use ash_domain::datalayer::memory::InMemoryDataLayer;
     /// # use std::sync::Arc;
     /// # struct Todo;
@@ -114,15 +116,19 @@ impl Domain {
     /// #         vec![Attribute::scalar::<String>("id"), Attribute::scalar::<String>("message")]
     /// #     }
     /// #     fn actions() -> Vec<ActionDef> {
-    /// #         vec![ActionDef::write("create"), ActionDef::read("read")]
+    /// #         vec![ActionDef::create("create"), ActionDef::read("read")]
     /// #     }
     /// # }
     /// # async fn run() -> ash_domain::Result<()> {
     /// let domain = Domain::builder().register::<Todo>().permissive().build();
     /// let ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
     ///
-    /// // Plain rows; params are the layer's convention, as on any read:
-    /// let todos: Vec<Record> = domain.read::<Todo>(&ctx).filter("limit", 50).await?;
+    /// // Matching rows, at most 50:
+    /// let todos: Vec<Record> = domain
+    ///     .read::<Todo>(&ctx)
+    ///     .filter(Filter::eq("message", "buy milk"))
+    ///     .limit(50)
+    ///     .await?;
     ///
     /// // One row by primary key:
     /// let one: Option<Record> = domain.read::<Todo>(&ctx).get("some-id").await?;
@@ -142,6 +148,7 @@ impl Domain {
             domain: self,
             ctx,
             action: None,
+            filter: None,
             params: Record::new(),
             load: Vec::new(),
             aggregates: Vec::new(),
@@ -165,23 +172,54 @@ impl<'a, R: Resource, B: Store, L, P> ReadRequest<'a, R, B, L, P> {
         self
     }
 
-    /// Set a param in the layer-interpreted bag — same contract as
-    /// [`Query::param`]: what `key` means is the data layer's convention; the
-    /// core attaches no semantics (a bound like `"limit"` is a layer convention
-    /// too, not a core concept).
-    pub fn filter(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
+    /// Narrow the read to rows matching `filter`, combined with **and** with
+    /// any filter already set.
+    ///
+    /// ```
+    /// # use ash_domain::{Domain, Context, Resource, Attribute, ActionDef, Record, Filter};
+    /// # use ash_domain::datalayer::memory::InMemoryDataLayer;
+    /// # use std::sync::Arc;
+    /// # struct Todo;
+    /// # impl Resource for Todo {
+    /// #     const NAME: &'static str = "todo";
+    /// #     type Data = Record;
+    /// #     fn attributes() -> Vec<Attribute> {
+    /// #         vec![Attribute::scalar::<String>("id"), Attribute::scalar::<bool>("done")]
+    /// #     }
+    /// #     fn actions() -> Vec<ActionDef> { vec![ActionDef::read("read")] }
+    /// # }
+    /// # async fn run() -> ash_domain::Result<()> {
+    /// # let domain = Domain::builder().register::<Todo>().permissive().build();
+    /// # let ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
+    /// let open: Vec<Record> = domain
+    ///     .read::<Todo>(&ctx)
+    ///     .filter(Filter::eq("done", false))
+    ///     .await?;
+    /// # let _ = open;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn filter(mut self, filter: Filter) -> Self {
+        self.filter = Some(match self.filter.take() {
+            Some(existing) => existing.and(filter),
+            None => filter,
+        });
+        self
+    }
+
+    /// Set an input for the read action's own
+    /// [`Preparation`](crate::action::Preparation)s — see [`Query::params`].
+    /// It does not filter anything by itself; use [`filter`](ReadRequest::filter)
+    /// for that.
+    pub fn param(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.params.insert(key, value);
         self
     }
 
-    /// Merge a whole **typed param bag** into the layer-interpreted params —
-    /// the compile-checked sibling of [`filter`](ReadRequest::filter). `params`
-    /// is anything [`IntoRecord`] (typically a `#[derive(IntoRecord)]` struct
-    /// you define), so your layer's param convention gets field names and types
-    /// the compiler checks instead of strings. The core still attaches no
-    /// semantics to any key — a `limit` field means whatever your data layer
-    /// says it means, exactly as with [`filter`](ReadRequest::filter). A key
-    /// set both ways keeps the later value.
+    /// Merge a typed struct of preparation inputs (anything [`IntoRecord`],
+    /// typically a `#[derive(IntoRecord)]` struct) into the params — the
+    /// compile-checked sibling of [`param`](ReadRequest::param). A key set both
+    /// ways keeps the later value.
     ///
     /// [`IntoRecord`] is fallible (an out-of-`i64`-range integer field has no
     /// lossless neutral form); a conversion failure is kept — first one wins —
@@ -204,19 +242,19 @@ impl<'a, R: Resource, B: Store, L, P> ReadRequest<'a, R, B, L, P> {
     /// #     }
     /// # }
     /// #[derive(IntoRecord)]
-    /// struct OpenTodos {
-    ///     done: bool,
-    ///     limit: i64,
+    /// struct Search {
+    ///     term: String,
     /// }
     ///
     /// # async fn run() -> ash_domain::Result<()> {
     /// # let domain = Domain::builder().register::<Todo>().permissive().build();
     /// # let ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
-    /// let open: Vec<Record> = domain
+    /// // The read action's preparations decide what `term` does.
+    /// let found: Vec<Record> = domain
     ///     .read::<Todo>(&ctx)
-    ///     .params(OpenTodos { done: false, limit: 10 })
+    ///     .params(Search { term: "milk".into() })
     ///     .await?;
-    /// # let _ = open;
+    /// # let _ = found;
     /// # Ok(())
     /// # }
     /// ```
@@ -233,7 +271,7 @@ impl<'a, R: Resource, B: Store, L, P> ReadRequest<'a, R, B, L, P> {
     /// Bound this read to at most `limit` rows.
     ///
     /// A read that sets no bound of its own still runs under the domain's
-    /// [`max_rows`](crate::DomainConfig::max_rows) ceiling — this is how a caller
+    /// [`max_rows`](crate::DomainBuilder::max_rows) ceiling — this is how a caller
     /// states a smaller, deliberate one (a page size), and the only way to read
     /// more rows than the ceiling allows without changing the domain.
     ///
@@ -317,7 +355,7 @@ impl<'a, R: Resource, B: Store, L, P> ReadRequest<'a, R, B, L, P> {
     /// `"comments.author"`) alongside each row. Moves the request into the
     /// loaded shape: `.await` now yields [`Loaded`] rows. Repeatable. Loaded
     /// destinations are authorized and redacted like a direct read of them —
-    /// see [`Domain::read_loaded`].
+    /// a denial on a loaded relationship fails the whole read.
     pub fn load(mut self, path: impl Into<String>) -> ReadRequest<'a, R, B, WithLoad, P> {
         self.load.push(path.into());
         self.cast()
@@ -362,6 +400,7 @@ impl<'a, R: Resource, B: Store, L, P> ReadRequest<'a, R, B, L, P> {
             domain: self.domain,
             ctx: self.ctx,
             action: self.action,
+            filter: self.filter,
             params: self.params,
             load: self.load,
             limit: self.limit,
@@ -387,6 +426,7 @@ impl<'a, R: Resource, B: Store, L, P> ReadRequest<'a, R, B, L, P> {
             .action
             .unwrap_or_else(|| self.domain.default_read_action(R::NAME));
         let mut query = Query::new(R::NAME);
+        query.filter = self.filter;
         query.params = self.params;
         query.load = self.load;
         query.limit = self.limit;
@@ -403,13 +443,10 @@ impl<'a, R: Resource, B: Store, L, P> ReadRequest<'a, R, B, L, P> {
 
 impl<'a, R: Resource, B: Store> ReadRequest<'a, R, B, NoLoad, NoReport> {
     /// Fetch one row by primary key, or `None` — a read like any other
-    /// (authorized, redacted), issued as the reserved key-set query on the
+    /// (authorized, redacted), issued as an `in` filter on the
     /// primary key. Any params already set on the request still apply.
     pub async fn get(mut self, id: impl Into<Value>) -> Result<Option<R::Data>> {
-        self.params.insert(
-            crate::query::reserved::IN,
-            in_param(R::primary_key(), vec![id.into()]),
-        );
+        self = self.filter(Filter::is_in(R::primary_key(), [id.into()]));
         let (domain, ctx, action, query) = self.parts()?;
         let (records, _, _) = domain.read_records::<R>(ctx, &action, query).await?;
         records.first().map(R::Data::from_record).transpose()
@@ -457,15 +494,74 @@ impl<'a, R: Resource, B: Store> ReadRequest<'a, R, B, NoLoad, NoReport> {
     /// # }
     /// ```
     pub async fn page(self) -> Result<Page<R::Data>> {
-        let sort = self.sort.clone();
-        let (domain, ctx, action, query) = self.parts()?;
-        let limit = query.limit;
-        let (records, _, _) = domain.read_records::<R>(ctx, &action, query).await?;
-        // The cursor is built from the *raw* rows, before conversion: a sort key
-        // the caller may not read is still a valid position, and redaction must
-        // not silently move where the next page starts.
-        let cursor = Page::<R::Data>::cursor_for(&records, &sort, limit);
-        let rows = records
+        let (domain, ctx, action, mut query) = self.parts()?;
+        let Some(limit) = query.limit else {
+            // No page size: the whole result set comes back, so there is no
+            // next page.
+            let (records, _, _) = domain.read_records::<R>(ctx, &action, query).await?;
+            let rows = records
+                .iter()
+                .map(R::Data::from_record)
+                .collect::<Result<_>>()?;
+            return Ok(Page { rows, cursor: None });
+        };
+
+        // Rows withheld from the caller (see `ReadReport::withheld`) leave gaps.
+        // Fill the page by reading on past them internally, so the caller never
+        // sees where a withheld row sits and paging never stops early. The extra
+        // reading is bounded by the domain's row ceiling.
+        let budget = domain.max_rows().map_or(u64::MAX, |m| u64::from(m.get()));
+        let mut scanned: u64 = 0;
+        let mut kept: Vec<crate::value::Record> = Vec::new();
+        // The order the read actually ran in: the caller's sort keys, any a
+        // preparation added, and the primary key as tie-breaker.
+        let mut sort;
+        let more = loop {
+            let window = limit - kept.len() as u32;
+            query.limit = Some(window);
+            let (records, effective, report) = domain
+                .read_records::<R>(ctx, &action, query.clone())
+                .await?;
+            sort = effective.sort;
+            let returned = (records.len() + report.withheld) as u64;
+            kept.extend(records);
+            let window_full = returned >= u64::from(window);
+            // A cursor is made of the sort values, so a hidden one (the primary
+            // key, or a key a preparation added) leaves no position to resume.
+            if window_full
+                && let Some(hidden) = report
+                    .redactions
+                    .iter()
+                    .find(|r| sort.iter().any(|k| k.attribute == r.attribute))
+            {
+                return Err(Error::Forbidden(format!(
+                    "cannot page `{}`: its sort key `{}` is hidden from this caller",
+                    R::NAME,
+                    hidden.attribute
+                )));
+            }
+            if !window_full || kept.len() as u32 >= limit || report.withheld == 0 {
+                break window_full;
+            }
+            scanned += returned;
+            if scanned > budget {
+                return Err(Error::Unsupported(format!(
+                    "a page of `{}` skipped more than the domain's row ceiling of rows \
+                     hidden from this caller: narrow the filter",
+                    R::NAME
+                )));
+            }
+            query.after = report.resume;
+        };
+
+        // The cursor is the last row the caller received, so it carries only
+        // values the caller may see (a hidden sort key was already refused).
+        let cursor = if more {
+            Page::<R::Data>::cursor_for(&kept, kept.len(), &sort, Some(limit))
+        } else {
+            None
+        };
+        let rows = kept
             .iter()
             .map(R::Data::from_record)
             .collect::<Result<Vec<_>>>()?;
@@ -536,11 +632,12 @@ impl<'a, R: Resource, B: Store> ReadRequest<'a, R, B, NoLoad, NoReport> {
         self.limit = Some(u32::try_from(probe).unwrap_or(u32::MAX));
 
         let (domain, ctx, action, query) = self.parts()?;
-        let (mut records, _, _) = domain.read_records::<R>(ctx, &action, query).await?;
+        let (mut records, _, report) = domain.read_records::<R>(ctx, &action, query).await?;
 
         // A probe row came back ⇒ the result set continues past this page. Drop
         // it: the caller asked for `size` rows and must not receive `size + 1`.
-        let has_more = records.len() as u64 > u64::from(size);
+        // Withheld rows count, so withholding never hides that more follow.
+        let has_more = (records.len() + report.withheld) as u64 > u64::from(size);
         records.truncate(size as usize);
         debug_assert!(
             records.len() as u64 <= u64::from(size),
@@ -563,10 +660,7 @@ impl<'a, R: Resource, B: Store> ReadRequest<'a, R, B, WithLoad, NoReport> {
     /// Fetch one row by primary key with its requested loads resolved, or
     /// `None` — the loaded form of [`get`](ReadRequest::get).
     pub async fn get(mut self, id: impl Into<Value>) -> Result<Option<Loaded<R::Data>>> {
-        self.params.insert(
-            crate::query::reserved::IN,
-            in_param(R::primary_key(), vec![id.into()]),
-        );
+        self = self.filter(Filter::is_in(R::primary_key(), [id.into()]));
         let (domain, ctx, action, query) = self.parts()?;
         let (rows, _) = domain
             .read_loaded_with_report::<R>(ctx, &action, query)
@@ -580,10 +674,7 @@ impl<'a, R: Resource, B: Store> ReadRequest<'a, R, B, NoLoad, WithReport> {
     /// report-carrying form of [`get`](ReadRequest::get), completing the
     /// output matrix (see the [module docs](self)).
     pub async fn get(mut self, id: impl Into<Value>) -> Result<AuthorizedOne<R::Data>> {
-        self.params.insert(
-            crate::query::reserved::IN,
-            in_param(R::primary_key(), vec![id.into()]),
-        );
+        self = self.filter(Filter::is_in(R::primary_key(), [id.into()]));
         let (domain, ctx, action, query) = self.parts()?;
         let (records, _, report) = domain.read_records::<R>(ctx, &action, query).await?;
         let row = records.first().map(R::Data::from_record).transpose()?;
@@ -596,10 +687,7 @@ impl<'a, R: Resource, B: Store> ReadRequest<'a, R, B, WithLoad, WithReport> {
     /// together with the redaction report — the loaded, report-carrying form
     /// of [`get`](ReadRequest::get).
     pub async fn get(mut self, id: impl Into<Value>) -> Result<AuthorizedOne<Loaded<R::Data>>> {
-        self.params.insert(
-            crate::query::reserved::IN,
-            in_param(R::primary_key(), vec![id.into()]),
-        );
+        self = self.filter(Filter::is_in(R::primary_key(), [id.into()]));
         let (domain, ctx, action, query) = self.parts()?;
         let (rows, report) = domain
             .read_loaded_with_report::<R>(ctx, &action, query)
@@ -660,6 +748,7 @@ impl<T> Page<T> {
     /// knows. An unsorted read has no position to describe and yields `None`.
     fn cursor_for(
         records: &[crate::value::Record],
+        matched: usize,
         sort: &[crate::query::SortKey],
         limit: Option<u32>,
     ) -> Option<crate::query::Cursor> {
@@ -668,18 +757,22 @@ impl<T> Page<T> {
         }
         let last = records.last()?;
         // Short page ⇒ end of the set. With no limit the whole set came back,
-        // which is likewise the end.
-        let full = limit.is_some_and(|l| records.len() as u64 >= u64::from(l));
+        // which is likewise the end. `matched` includes withheld rows.
+        let full = limit.is_some_and(|l| matched as u64 >= u64::from(l));
         if !full {
             return None;
         }
-        // Every sort key must be present on the row, or the cursor would point
-        // at a position the layer cannot resume from.
-        let keys: Option<Vec<crate::value::Value>> = sort
+        // An absent attribute is a null, which has a defined place in the order
+        // (see `Query::sort`), so it is a position like any other.
+        let keys = sort
             .iter()
-            .map(|k| last.get(&k.attribute).cloned())
+            .map(|k| {
+                last.get(&k.attribute)
+                    .cloned()
+                    .unwrap_or(crate::value::Value::Null)
+            })
             .collect();
-        keys.map(crate::query::Cursor::from_keys)
+        Some(crate::query::Cursor::from_keys(keys))
     }
 }
 
@@ -741,14 +834,8 @@ impl<T> OffsetPage<T> {
 
 // ── the four run shapes ──────────────────────────────────────────────────────
 
-/// The boxed future a [`ReadRequest`] resolves to. `Send` on a default build;
-/// with the `trace` feature the pipeline holds a span guard across `.await`s,
-/// making **every** domain future `!Send` (a pre-existing property of that
-/// feature, not specific to this builder), so the alias mirrors that.
-#[cfg(not(feature = "trace"))]
+/// The boxed future a [`ReadRequest`] resolves to.
 type ReadFut<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
-#[cfg(feature = "trace")]
-type ReadFut<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + 'a>>;
 
 impl<'a, R, B> IntoFuture for ReadRequest<'a, R, B, NoLoad, NoReport>
 where
@@ -835,11 +922,13 @@ mod tests {
     use std::sync::Arc;
 
     use crate::datalayer::memory::InMemoryDataLayer;
+    use crate::domain::DomainConfig;
     use crate::policy::{PolicySet, ScopedPolicy};
+    use crate::resource::erase;
     use crate::resource::{Cardinality, Relationship};
     use crate::{
-        ActionDef, ActionInput, Attribute, Context, Domain, DomainConfig, DomainContext, Error,
-        Filter, Query, Record, Resource, Value, erase,
+        ActionDef, ActionInput, Attribute, Context, Domain, DomainContext, Error, Filter, Query,
+        Record, Resource, Value,
     };
 
     struct Author;
@@ -854,7 +943,7 @@ mod tests {
             ]
         }
         fn actions() -> Vec<ActionDef> {
-            vec![ActionDef::write("create"), ActionDef::read("read")]
+            vec![ActionDef::create("create"), ActionDef::read("read")]
         }
         fn relationships() -> Vec<Relationship> {
             vec![Relationship {
@@ -883,7 +972,7 @@ mod tests {
             ]
         }
         fn actions() -> Vec<ActionDef> {
-            vec![ActionDef::write("create"), ActionDef::read("read")]
+            vec![ActionDef::create("create"), ActionDef::read("read")]
         }
     }
 
@@ -897,7 +986,7 @@ mod tests {
             vec![Attribute::scalar::<String>("id")]
         }
         fn actions() -> Vec<ActionDef> {
-            vec![ActionDef::write("create"), ActionDef::read("list")]
+            vec![ActionDef::create("create"), ActionDef::read("list")]
         }
     }
 
@@ -915,11 +1004,10 @@ mod tests {
     /// Seed one author (returning its id) and `posts` posts pointing at it.
     async fn seed(d: &Domain, ctx: &mut Context<Arc<InMemoryDataLayer>>, posts: usize) -> Value {
         let author = d
-            .handle_action::<Author>(
+            .run::<Author>(
                 ctx,
                 "create",
-                ActionInput::create(Record::from_iter([("name", "alice"), ("secret", "s3cr3t")]))
-                    .unwrap(),
+                ActionInput::create(Record::from_iter([("name", "alice"), ("secret", "s3cr3t")])),
             )
             .await
             .unwrap()
@@ -927,14 +1015,13 @@ mod tests {
             .unwrap();
         let id = author.get("id").unwrap().clone();
         for i in 0..posts {
-            d.handle_action::<Post>(
+            d.run::<Post>(
                 ctx,
                 "create",
                 ActionInput::create(Record::from_iter([
                     ("author_id", id.clone()),
                     ("title", Value::from(format!("post-{i}"))),
-                ]))
-                .unwrap(),
+                ])),
             )
             .await
             .unwrap();
@@ -972,9 +1059,7 @@ mod tests {
         let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
         seed(&d, &mut ctx, 3).await;
 
-        // `"limit"` is the in-memory layer's own convention, not a core concept
-        // — the builder hands the bag through untouched, like any read.
-        let rows: Vec<Record> = d.read::<Post>(&ctx).filter("limit", 2).await.unwrap();
+        let rows: Vec<Record> = d.read::<Post>(&ctx).limit(2).await.unwrap();
         assert_eq!(rows.len(), 2);
     }
 
@@ -982,13 +1067,9 @@ mod tests {
     async fn default_action_is_the_first_declared_read() {
         let d = domain_with(PolicySet::permissive());
         let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
-        d.handle_action::<Widget>(
-            &mut ctx,
-            "create",
-            ActionInput::create(Record::new()).unwrap(),
-        )
-        .await
-        .unwrap();
+        d.run::<Widget>(&mut ctx, "create", ActionInput::create(Record::new()))
+            .await
+            .unwrap();
 
         // `Widget` declares no action named "read"; the builder must fall back
         // to its first declared read action ("list") rather than erroring.
@@ -1010,15 +1091,16 @@ mod tests {
     struct HideOnRead;
     #[async_trait::async_trait]
     impl crate::policy::Policy for HideOnRead {
-        async fn authorize_attribute_read(
+        async fn authorize(
             &self,
-            _resource: &str,
-            _action: &str,
-            _attribute: &str,
-            _record: &Record,
-            _actor: Option<&Record>,
+            req: &crate::policy::PolicyRequest<'_>,
         ) -> crate::policy::Decision {
-            crate::policy::Decision::Forbid("hidden".into())
+            match req.check {
+                crate::policy::PolicyCheck::AttributeRead => {
+                    crate::policy::Decision::Forbid("hidden".into())
+                }
+                _ => crate::policy::Decision::NotApplicable,
+            }
         }
     }
 
@@ -1054,14 +1136,14 @@ mod tests {
 
     #[tokio::test]
     async fn erased_read_rejects_unresolvable_requests() {
-        // `handle_action` resolves no loads/aggregates/computed: a query that
+        // `run` resolves no loads/aggregates/computed: a query that
         // carries them must fail loudly, never be silently dropped.
         let d = domain_with(PolicySet::permissive());
         let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 
         let query = Query::new("author").load(["posts"]);
         let err = d
-            .handle_action::<Author>(&mut ctx, "read", ActionInput::read(query.clone()))
+            .run::<Author>(&mut ctx, "read", ActionInput::read(query.clone()))
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Invalid { .. }), "got: {err:?}");
@@ -1082,10 +1164,10 @@ mod tests {
         // A `Filter` names no resource (the type parameter does) and cannot
         // carry loads; the executor stamps the resource on dispatch.
         let outcome = d
-            .handle_action::<Post>(
+            .run::<Post>(
                 &mut ctx,
                 "read",
-                ActionInput::read(Filter::new().param("limit", 1)),
+                ActionInput::read(Filter::eq("title", "post-1")),
             )
             .await
             .unwrap();

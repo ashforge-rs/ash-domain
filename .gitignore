@@ -5,6 +5,9 @@ Cargo.lock.bak
 **/*.rs.bk
 *.pdb
 
+# The petstore example's SQLite database, when run from here
+/petstore.db*
+
 # Personal Claude Code settings (permissions, local paths)
 /.claude/settings.json
 /.claude/settings.local.json

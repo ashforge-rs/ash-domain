@@ -1,7 +1,7 @@
 //! The [`Extension`] system — how `ash-*` crates attach to a resource.
 //!
 //! An extension observes and augments actions through lifecycle hooks the
-//! [`Domain`](crate::Domain) invokes around every action. This is the seam that
+//! [`Domain`](crate::Domain) invokes around every action. This is the trait that
 //! turns the ecosystem's standalone primitives into resource features:
 //!
 //! | Extension | ash-* crate | Hook |
@@ -19,13 +19,13 @@ use std::any::Any;
 
 use async_trait::async_trait;
 
-use crate::action::{ActionResult, Changeset};
+use crate::action::{ActionOutcome, Changeset};
 use crate::error::Result;
 use crate::query::Query;
 use crate::value::Record;
 
 // The shipped extensions are opt-in: each pulls an `ash-*` crate that a default
-// build does not link. The `Extension` seam itself is always here — these are
+// build does not link. The `Extension` trait itself is always here — these are
 // three implementations of it, not the mechanism.
 #[cfg(feature = "audit")]
 pub mod audit;
@@ -137,17 +137,17 @@ pub trait Extension: Send + Sync {
     /// enqueue a job) belongs — read the persisted truth from `result`, not the
     /// staged `changeset`.
     ///
-    /// **Failure semantics depend on the store's transaction seam** (see
+    /// **Failure semantics depend on whether the store has transactions** (see
     /// [`Store::begin`](crate::Store::begin)). With a transaction open, this runs
     /// *before* the commit, so returning `Err` rolls the write back — nothing
-    /// durable is left behind. With no transaction seam (the default), the write
+    /// durable is left behind. With no transactions (the default), the write
     /// has *already* committed by the time this runs, so returning `Err` surfaces
     /// to the caller on a row that **stands committed** — the framework cannot
     /// undo it. Either way the returned error is the caller's, and this hook is
     /// **not retried**; at-least-once delivery of the side effect (an outbox) is a
     /// consumer concern. Events are emitted post-commit, best-effort, after every
     /// extension's `after_action` returns `Ok`.
-    async fn after_action(&self, changeset: &Changeset, result: &mut ActionResult) -> Result<()> {
+    async fn after_action(&self, changeset: &Changeset, result: &mut ActionOutcome) -> Result<()> {
         let _ = (changeset, result);
         Ok(())
     }

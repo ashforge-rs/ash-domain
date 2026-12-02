@@ -4,34 +4,46 @@
 //! crates.io and GitHub, not by rustdoc), so its one code block lives here too —
 //! if the API moves, this fails to build rather than the README quietly going
 //! stale. Keep the two in step.
+#![cfg(feature = "derive")]
 
 use std::sync::Arc;
 
+use ash_domain::action::Changeset;
 use ash_domain::datalayer::memory::InMemoryDataLayer;
-use ash_domain::{Context, Domain, Query, Record, Resource, Result};
+use ash_domain::{Context, Domain, Error, Resource, Result, Value, filter, record};
 
 #[derive(Resource, Default, Debug)]
-#[resource(name = "note")]
-struct Note {
+#[action(create, name = "create", validate = has_title)]
+struct Todo {
     #[attribute(primary_key)]
-    id: Option<String>,
+    id: String,
     title: String,
+    #[attribute(default = false)]
+    done: bool,
+}
+
+#[ash_domain::validation]
+async fn has_title(cs: &Changeset) -> Result<()> {
+    match cs.attribute("title").and_then(Value::as_str) {
+        Some(t) if !t.trim().is_empty() => Ok(()),
+        _ => Err(Error::invalid_field("title", "a todo needs a title")),
+    }
 }
 
 async fn run() -> Result<()> {
-    // Default-deny is the default; this domain is gated elsewhere, so it says so.
-    let domain = Domain::builder().register::<Note>().permissive().build();
+    // Authorization is default-deny; `permissive()` opts out for this example.
+    let domain = Domain::builder().register::<Todo>().permissive().build();
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 
-    let note = Note::create(
-        &domain,
-        &mut ctx,
-        Record::from_iter([("title", "buy milk")]),
-    )
-    .await?;
-    let all = Note::read(&domain, &mut ctx, Query::new("note")).await?;
+    domain
+        .create::<Todo>(&mut ctx, record! { title: "buy milk" })
+        .await?;
+    let open: Vec<Todo> = domain
+        .read::<Todo>(&ctx)
+        .filter(filter!(Todo: !done))
+        .await?;
 
-    println!("{} of {} notes", note.title, all.len());
+    println!("{} open todo(s)", open.len());
     Ok(())
 }
 

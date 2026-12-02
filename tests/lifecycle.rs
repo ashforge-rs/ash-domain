@@ -1,19 +1,17 @@
-//! End-to-end coverage for **orderly domain shutdown** — the `Closable` seam,
+//! End-to-end coverage for **orderly domain shutdown** — the `Closable` trait,
 //! the close gate, and `Domain::close`.
 //!
 //! These assert *observable behavior*: a closing domain refuses new work with
 //! `Closing` (and does so having touched nothing), and `close` drives every
 //! registered `Closable` in reverse registration order, best-effort, even when
 //! one of them fails.
+#![cfg(feature = "derive")]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ash_domain::datalayer::memory::InMemoryDataLayer;
-use ash_domain::{
-    Closable, Context, Domain, DomainConfig, DomainContext, Error, PolicySet, Record, Resource,
-    erase,
-};
+use ash_domain::{Closable, Context, Domain, DomainBuilder, Error, Record, Resource};
 
 #[derive(Resource, Default, Debug)]
 #[resource(name = "note")]
@@ -23,15 +21,8 @@ struct Note {
     title: String,
 }
 
-fn note_domain(dc: DomainContext) -> Domain {
-    Domain::new(
-        DomainConfig {
-            resources: vec![erase::<Note>()],
-            policies: PolicySet::permissive(),
-            ..DomainConfig::default()
-        },
-        dc,
-    )
+fn note_domain(builder: DomainBuilder) -> Domain {
+    builder.register::<Note>().permissive().build()
 }
 
 /// A `Closable` that appends its label to a shared log when closed, so the test
@@ -57,11 +48,12 @@ impl Closable for Recorder {
 
 #[tokio::test]
 async fn closing_domain_refuses_new_actions_fail_closed() {
-    let domain = note_domain(DomainContext::new());
+    let domain = note_domain(Domain::builder());
     let mut ctx = Context::new(Arc::new(InMemoryDataLayer::new()));
 
     // Before close: a create works.
-    Note::create(&domain, &mut ctx, Record::from_iter([("title", "a")]))
+    domain
+        .create::<Note>(&mut ctx, Record::from_iter([("title", "a")]))
         .await
         .expect("create before close");
 
@@ -70,7 +62,8 @@ async fn closing_domain_refuses_new_actions_fail_closed() {
 
     // After the gate flips, a new action is refused with `Closing` — a lifecycle
     // signal, not a `Forbidden`/`Invalid`, and nothing was persisted.
-    let err = Note::create(&domain, &mut ctx, Record::from_iter([("title", "b")]))
+    let err = domain
+        .create::<Note>(&mut ctx, Record::from_iter([("title", "b")]))
         .await
         .expect_err("create after close must fail");
     assert!(matches!(err, Error::Closing(r) if r == "note"));
@@ -79,18 +72,18 @@ async fn closing_domain_refuses_new_actions_fail_closed() {
 #[tokio::test]
 async fn close_drives_closables_in_reverse_registration_order() {
     let log = Arc::new(Mutex::new(Vec::new()));
-    let dc = DomainContext::new()
-        .with_closable(Recorder {
+    let dc = Domain::builder()
+        .closable_client(Recorder {
             label: "first",
             log: log.clone(),
             fail: false,
         })
-        .with_closable(Recorder {
+        .closable_client(Recorder {
             label: "second",
             log: log.clone(),
             fail: false,
         })
-        .with_closable(Recorder {
+        .closable_client(Recorder {
             label: "third",
             log: log.clone(),
             fail: false,
@@ -123,10 +116,10 @@ async fn close_is_best_effort_across_a_failing_closable() {
         }
     }
 
-    let dc = DomainContext::new()
-        .with_closable(Counting(closed.clone(), false)) // ok
-        .with_closable(Counting(closed2, true)) // fails, closed first (reverse)
-        .with_closable(Counting(closed.clone(), false)); // ok
+    let dc = Domain::builder()
+        .closable_client(Counting(closed.clone(), false)) // ok
+        .closable_client(Counting(closed2, true)) // fails, closed first (reverse)
+        .closable_client(Counting(closed.clone(), false)); // ok
 
     let domain = note_domain(dc);
     let err = domain

@@ -10,7 +10,7 @@
 //! #[derive(Resource, Default)]
 //! #[resource(name = "note")]
 //! struct Note {
-//!     #[attribute(primary_key, uuid)]
+//!     #[attribute(primary_key)]
 //!     id: String,
 //!     title: String,
 //!     #[attribute(default = false)]
@@ -18,27 +18,29 @@
 //! }
 //! ```
 //!
-//! The generated code is three impls plus a typed method set, resolved by type:
+//! The generated code is three impls:
 //!
 //! * `impl ash_domain::Resource` — the resource name (from `#[resource(name =
-//!   "…")]`, defaulting to the lower-cased type name), one [`Attribute`] per
+//!   "…")]`, defaulting to the lower-cased type name), one `Attribute` per
 //!   field (its type inferred from the Rust type and refined by
 //!   `#[attribute(...)]`), a default set of CRUD actions, and `type Data =
-//!   Self`.
+//!   Self`. Declare **actions** and what they run with a repeatable
+//!   `#[action(update, name = "complete", change = mark_done, validate = …)]`
+//!   (kinds: `create` / `update` / `destroy` / `read` / `generic`; steps:
+//!   `change`, `validate`, `prepare`, `handler`), and append hand-built ones
+//!   with `#[resource(actions = path)]`.
 //! * `impl ash_domain::FromRecord` / `impl ash_domain::IntoRecord` — field-by-field
-//!   conversions between the struct and the neutral `Record`, so the typed
-//!   `Note::create` hands back a typed `Note`.
-//! * Typed action methods — `Note::create` / `read` / `get` / `update` /
-//!   `destroy`, each wrapping the single `Domain::handle_action` entry point and
-//!   projecting its outcome back into the typed row (`get` fetches one row by
-//!   primary key, as an authorized read). Declare **custom actions** with a repeatable
-//!   `#[action(update, name = "completed")]` (kinds: `create` / `update` /
-//!   `destroy` / `read`) and the derive emits the matching `ActionDef` and a
-//!   `Note::completed(…)` method; the action's behavior is attached separately as
-//!   a `Change`, since the attribute only *declares* it.
+//!   conversions between the struct and the neutral `Record`, so
+//!   `domain.create::<Note>(…)` takes and returns a typed `Note`.
 //!
-//! Hand-write the impls when you need generic actions (which carry a handler) or
-//! bespoke pipelines beyond what `#[action(...)]` declares.
+//! Run actions through the `Domain`: `domain.create::<Note>(&mut ctx, note)`,
+//! `domain.read::<Note>(&ctx)`, and `domain.run::<Note>(&mut ctx, "completed",
+//! input)` for a custom action.
+//!
+//! The attribute macros [`change`](macro@change), [`validation`](macro@validation),
+//! [`preparation`](macro@preparation), [`policy`](macro@policy) and
+//! [`handler`](macro@handler) turn a plain function into a type implementing the
+//! matching trait, for use in `#[action(...)]` or anywhere the trait is expected.
 //!
 //! For a plain data type that is *not* a resource — a typed action-params
 //! struct, a read projection, a generic action's output — derive just the
@@ -46,20 +48,18 @@
 //! [`IntoRecord`](macro@IntoRecord), so it flows through the pipeline without a
 //! hand-built `Record`.
 //!
-//! Two further derives cut the boilerplate around **typed queries** (a `read`
-//! reached through `Domain::query` that returns a custom shape):
-//!
-//! * [`Projection`](macro@Projection) — a read-only [`Resource`](macro@Resource)
-//!   (one `read` action, no CRUD verbs): the shape a typed query returns.
-//! * [`TypedQuery`](macro@TypedQuery) — the whole `impl ash_domain::TypedQuery<B>`
-//!   block from one `#[query(resource = …, backend = …, run = …)]` attribute.
+//! For **typed queries** (a `read` reached through `Domain::query` that returns
+//! a custom shape), declare the result with `#[resource(read_only)]` — a single
+//! `read` action instead of the CRUD set — and derive
+//! [`TypedQuery`](macro@TypedQuery) for the whole `impl ash_domain::TypedQuery<B>`
+//! block from one `#[query(resource = …, backend = …, run = …)]` attribute.
 
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{Data, DeriveInput, Fields, Lit, Path, Type, parse_macro_input};
 
 /// The conversion strategy for a field, chosen from its Rust type. It decides
-/// how the field is read from / written to a [`Value`] in the generated
+/// how the field is read from / written to a `Value` in the generated
 /// `FromRecord` / `IntoRecord` impls.
 #[derive(Clone, Copy)]
 enum Conv {
@@ -70,10 +70,10 @@ enum Conv {
     Bytes,
     /// A `#[derive(ValueEnum)]` field: round-trips through the field type's own
     /// `FromValue` / `From<T> for Value` impls (string-backed), so a fixed set of
-    /// variants is stored as a [`Value::Str`] but typed as the enum in Rust.
+    /// variants is stored as a `Value::Str` but typed as the enum in Rust.
     Enum,
     /// An embedded resource: round-trips through `FromRecord`/`IntoRecord` and a
-    /// [`Value::Map`], carrying `is_list` for a `Vec<T>` embed.
+    /// `Value::Map`, carrying `is_list` for a `Vec<T>` embed.
     Embed {
         is_list: bool,
     },
@@ -82,25 +82,26 @@ enum Conv {
 /// Derive `ash_domain::Resource` (plus `FromRecord` / `IntoRecord`) for a struct
 /// with named fields.
 ///
-/// Container attribute: `#[resource(name = "...")]`.
-/// Field attributes: `#[attribute(primary_key, private, uuid, timestamp,
-/// created_timestamp, updated_timestamp, column = "...", embed,
+/// Container attributes: `#[resource(name = "...", table = "...", tenant =
+/// "...", tenant_layer, read_only, actions = path)]` (`read_only` emits a single
+/// `read` action instead of the CRUD set — the shape a typed query returns), and the repeatable `#[action(...)]`,
+/// `#[relationship(...)]`, `#[aggregate(...)]` and `#[computed(...)]`.
+/// Field attributes: `#[attribute(primary_key, version, embed, enumerate,
 /// default = <literal>)]`. The core runs no built-in attribute validation;
-/// enforce presence/ranges/formats in a
-/// [`Validation`](ash_domain::action::Validation) on the action.
+/// enforce presence/ranges/formats in a `Validation` on the action.
 #[proc_macro_derive(
     Resource,
-    attributes(resource, attribute, relationship, aggregate, action)
+    attributes(resource, attribute, relationship, aggregate, action, computed)
 )]
 pub fn derive_resource(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    match expand(input, ActionSet::Crud) {
+    match expand(input) {
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
     }
 }
 
-fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::TokenStream> {
+fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let ident = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
@@ -109,6 +110,8 @@ fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::To
     let mut resource_name = ident.to_string().to_lowercase();
     let mut table: Option<String> = None;
     let mut tenant: Option<proc_macro2::TokenStream> = None;
+    let mut extra_actions: Option<syn::Path> = None;
+    let mut actions = ActionSet::Crud;
     for attr in &input.attrs {
         if attr.path().is_ident("resource") {
             attr.parse_nested_meta(|meta| {
@@ -128,9 +131,16 @@ fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::To
                 } else if meta.path.is_ident("tenant_layer") {
                     // Layer (schema/DB-per-tenant) strategy.
                     tenant = Some(quote!(::ash_domain::TenantStrategy::Layer));
+                } else if meta.path.is_ident("read_only") {
+                    // A projection / aggregation: one `read`, no writes.
+                    actions = ActionSet::ReadOnly;
+                } else if meta.path.is_ident("actions") {
+                    // A `fn() -> Vec<ActionDef>` whose actions are appended.
+                    extra_actions = Some(meta.value()?.parse()?);
                 } else {
                     return Err(meta.error(
-                        "unknown `resource` option (expected `name`, `table`, `tenant`, or `tenant_layer`)",
+                        "unknown `resource` option (expected `name`, `table`, `tenant`, \
+                         `tenant_layer`, `read_only`, or `actions`)",
                     ));
                 }
                 Ok(())
@@ -142,14 +152,29 @@ fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::To
     // repeatable attributes).
     let relationship_tokens = parse_relationships(&input.attrs)?;
     let aggregate_tokens = parse_aggregates(&input.attrs)?;
-    let (custom_action_defs, custom_action_methods) = parse_custom_actions(&input.attrs, ident)?;
+    let custom_action_defs = parse_custom_actions(&input.attrs)?;
 
     let fields = named_fields(&input, "Resource")?;
-    let (attribute_tokens, from_fields, into_fields, primary_key_name) = build_fields(fields)?;
+    let (attribute_tokens, from_fields, into_fields, keys) = build_fields(fields)?;
+    let computed_tokens = parse_computed(&input.attrs)?;
+    let version_method = keys.version.map(|name| {
+        quote! {
+            fn version_attribute() -> ::std::option::Option<::std::string::String> {
+                ::std::option::Option::Some(#name.to_string())
+            }
+        }
+    });
+    let computed_method = (!computed_tokens.is_empty()).then(|| {
+        quote! {
+            fn computed() -> ::std::vec::Vec<::ash_domain::Computed> {
+                ::std::vec![ #(#computed_tokens),* ]
+            }
+        }
+    });
 
     // Emit a `primary_key()` override when a field carried `#[attribute(primary_key)]`;
     // otherwise inherit the trait default (`"id"`).
-    let primary_key_method = primary_key_name.map(|name| {
+    let primary_key_method = keys.primary_key.map(|name| {
         quote! {
             fn primary_key() -> ::std::string::String {
                 #name.to_string()
@@ -174,136 +199,22 @@ fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::To
         }
     });
 
-    // Typed code interface: one associated fn per default CRUD action, the action
-    // name baked in, dispatching through the single `Domain::handle_action` entry
-    // point and projecting its raw-record outcome back into the typed row. This
-    // wraps the string-based API so the resource and action are both compile-checked
-    // at the call site. A read-only projection has no write verbs, so it gets no
-    // typed interface (it's read through `Domain::query`, not these CRUD helpers).
-    let typed_interface = match actions {
-        ActionSet::ReadOnly => quote!(),
-        ActionSet::Crud => quote! {
-        impl #impl_generics #ident #ty_generics #where_clause {
-            /// Create a record through the `create` action, returning the typed row.
-            pub async fn create(
-                __domain: &::ash_domain::Domain,
-                __ctx: &mut ::ash_domain::Context<impl ::ash_domain::Store>,
-                __params: impl ::ash_domain::IntoRecord,
-            ) -> ::ash_domain::Result<Self> {
-                __domain
-                    .handle_action::<Self>(__ctx, "create", ::ash_domain::ActionInput::create(__params)?)
-                    .await?
-                    .into_data::<Self>()
-            }
-
-            /// Create several records through the `create` action in one batch,
-            /// returning the typed rows in the order they were given.
-            ///
-            /// Every row runs the whole per-row pipeline and nothing is
-            /// persisted until all of them pass, so one denied or invalid row
-            /// persists none of the batch. The batch size is bounded by the
-            /// domain's `max_batch`.
-            pub async fn create_many<__I, __T>(
-                __domain: &::ash_domain::Domain,
-                __ctx: &mut ::ash_domain::Context<impl ::ash_domain::Store>,
-                __rows: __I,
-            ) -> ::ash_domain::Result<::std::vec::Vec<Self>>
-            where
-                __I: ::core::iter::IntoIterator<Item = __T>,
-                __T: ::ash_domain::IntoRecord,
-            {
-                __domain
-                    .handle_action::<Self>(
-                        __ctx,
-                        "create",
-                        ::ash_domain::ActionInput::create_many(__rows)?,
-                    )
-                    .await?
-                    .into_data_vec::<Self>()
-            }
-
-            /// Read records through the `read` action.
-            pub async fn read(
-                __domain: &::ash_domain::Domain,
-                __ctx: &mut ::ash_domain::Context<impl ::ash_domain::Store>,
-                __query: ::ash_domain::Query,
-            ) -> ::ash_domain::Result<::std::vec::Vec<Self>> {
-                __domain
-                    .handle_action::<Self>(__ctx, "read", ::ash_domain::ActionInput::read(__query))
-                    .await?
-                    .into_data_vec::<Self>()
-            }
-
-            /// Fetch a single record by primary-key value, or `None` if no such
-            /// row is visible.
-            ///
-            /// This is a **read** by primary key: it runs the `read` action, so it
-            /// is authorized, tenant-scoped, and redacted exactly like any other
-            /// read — never a raw storage `get` that would bypass the gate. It
-            /// issues the reserved key-set query (`primary_key ∈ [id]`), which
-            /// every data layer must honour, and returns the first matching row.
-            pub async fn get(
-                __domain: &::ash_domain::Domain,
-                __ctx: &mut ::ash_domain::Context<impl ::ash_domain::Store>,
-                __id: impl ::std::convert::Into<::ash_domain::Value>,
-            ) -> ::ash_domain::Result<::std::option::Option<Self>> {
-                let __query = ::ash_domain::Query::key_set(
-                    <Self as ::ash_domain::Resource>::NAME,
-                    <Self as ::ash_domain::Resource>::primary_key(),
-                    ::std::vec![__id.into()],
-                );
-                ::std::result::Result::Ok(Self::read(__domain, __ctx, __query).await?.into_iter().next())
-            }
-
-            /// Update the record `__id` through the `update` action.
-            pub async fn update(
-                __domain: &::ash_domain::Domain,
-                __ctx: &mut ::ash_domain::Context<impl ::ash_domain::Store>,
-                __id: ::ash_domain::Value,
-                __params: impl ::ash_domain::IntoRecord,
-            ) -> ::ash_domain::Result<Self> {
-                __domain
-                    .handle_action::<Self>(__ctx, "update", ::ash_domain::ActionInput::update(__id, __params)?)
-                    .await?
-                    .into_data::<Self>()
-            }
-
-            /// Destroy the record `__id` through the `destroy` action.
-            pub async fn destroy(
-                __domain: &::ash_domain::Domain,
-                __ctx: &mut ::ash_domain::Context<impl ::ash_domain::Store>,
-                __id: ::ash_domain::Value,
-            ) -> ::ash_domain::Result<()> {
-                __domain
-                    .handle_action::<Self>(__ctx, "destroy", ::ash_domain::ActionInput::destroy(__id))
-                    .await?;
-                ::std::result::Result::Ok(())
-            }
+    // The resource's full action list: the set's defaults, each replaced by a
+    // declared action of the same name (so `#[action(create, name = "create",
+    // validate = …)]` gives the default create its behaviour), then the other
+    // declared actions, then the `#[resource(actions = …)]` hook's.
+    let mut action_defs = Vec::new();
+    let mut custom_action_defs = custom_action_defs;
+    for (name, def) in actions.action_defs() {
+        match custom_action_defs.iter().position(|(n, _)| *n == name) {
+            Some(i) => action_defs.push(custom_action_defs.remove(i).1),
+            None => action_defs.push(def),
         }
-        },
-    };
-
-    // The resource's full action list: the set's defaults plus any declared
-    // custom actions.
-    let mut action_defs = actions.action_defs();
-    action_defs.extend(custom_action_defs);
-
-    // Typed methods for custom actions go in their own `impl` block so a read-only
-    // resource (no CRUD typed interface) can still declare custom read actions.
-    let custom_interface = if custom_action_methods.is_empty() {
-        quote!()
-    } else {
-        quote! {
-            impl #impl_generics #ident #ty_generics #where_clause {
-                #(#custom_action_methods)*
-            }
-        }
-    };
+    }
+    action_defs.extend(custom_action_defs.into_iter().map(|(_, def)| def));
+    let extra_actions = extra_actions.map(|path| quote! { __actions.extend(#path()); });
 
     Ok(quote! {
-        #typed_interface
-        #custom_interface
-
         impl #impl_generics ::ash_domain::resource::Resource for #ident #ty_generics #where_clause {
             const NAME: &'static str = #resource_name;
             type Data = Self;
@@ -313,12 +224,17 @@ fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::To
             }
 
             fn actions() -> ::std::vec::Vec<::ash_domain::action::ActionDef> {
-                ::std::vec![ #(#action_defs),* ]
+                #[allow(unused_mut)]
+                let mut __actions = ::std::vec![ #(#action_defs),* ];
+                #extra_actions
+                __actions
             }
 
             #table_method
             #tenant_method
             #primary_key_method
+            #version_method
+            #computed_method
 
             fn relationships() -> ::std::vec::Vec<::ash_domain::Relationship> {
                 ::std::vec![ #(#relationship_tokens),* ]
@@ -346,7 +262,7 @@ fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::To
 }
 
 /// Derive `ash_domain::TypedQuery<B>` — the boilerplate `impl` block for a typed
-/// query reached through [`Domain::query`](ash_domain::Domain::query).
+/// query reached through `Domain::query`.
 ///
 /// A typed query is an ordinary read whose result is a **custom resource** (a
 /// projection or aggregation). Writing the trait impl by hand is repetitive — the
@@ -391,15 +307,15 @@ fn expand(input: DeriveInput, actions: ActionSet) -> syn::Result<proc_macro2::To
 ///   and it is handed the `&Context<B>` so it can read the tenant / actor / args
 ///   it needs.
 /// - `backend = <Trait>` (optional, repeatable) — an extra bound on the backend
-///   `B` beyond [`Store`](ash_domain::Store), naming the capability trait that
+///   `B` beyond `Store`, naming the capability trait that
 ///   carries `run`. Omit when the method lives on `Store` itself.
 /// - `action = "<name>"` (optional) — authorize under this named read action of
 ///   the result resource instead of its first-declared read action.
 /// - `tenant_aware` (optional, bare flag) — assert that `run` scopes its own read
-///   by [`ctx.tenant()`](ash_domain::Context::tenant), so the domain admits it.
+///   by `ctx.tenant()`, so the domain admits it.
 ///   **Required** when the result `resource` is tenant-scoped, or the query is
 ///   refused with `MissingTenant` (see
-///   [`TypedQuery::tenant_aware`](ash_domain::TypedQuery::tenant_aware)); the
+///   `TypedQuery::tenant_aware`); the
 ///   `run` method must actually filter by the tenant.
 #[proc_macro_derive(TypedQuery, attributes(query))]
 pub fn derive_typed_query(input: TokenStream) -> TokenStream {
@@ -508,41 +424,6 @@ fn expand_typed_query(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     })
 }
 
-/// Derive a **read-only projection** [`Resource`](macro@Resource) — the shape a
-/// [`TypedQuery`](macro@TypedQuery) returns.
-///
-/// A projection / aggregation resource is not stored and not written: it exists
-/// only as the *result* of a typed query, so it needs no `create` / `update` /
-/// `destroy` actions — just a single `read` action for its policies to gate and
-/// redact under. This derive is exactly [`Resource`](macro@Resource) with that
-/// action set: one field per attribute (same `#[attribute(...)]` options), the
-/// `FromRecord` / `IntoRecord` conversions, and a lone `read` action.
-///
-/// ```ignore
-/// use ash_domain::Projection;
-///
-/// #[derive(Projection, Default)]
-/// #[resource(name = "owner_stats")]
-/// struct OwnerStats {
-///     owner_id: String,
-///     open_count: i64,
-/// }
-/// ```
-///
-/// Use plain [`Resource`](macro@Resource) instead when the type is stored and
-/// needs the full CRUD action set.
-#[proc_macro_derive(
-    Projection,
-    attributes(resource, attribute, relationship, aggregate, action)
-)]
-pub fn derive_projection(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    match expand(input, ActionSet::ReadOnly) {
-        Ok(tokens) => tokens.into(),
-        Err(err) => err.to_compile_error().into(),
-    }
-}
-
 /// Which action set a `Resource`-shaped derive emits.
 #[derive(Clone, Copy)]
 enum ActionSet {
@@ -556,15 +437,17 @@ impl ActionSet {
     /// The default `ActionDef` elements this set generates, as individual
     /// expressions. `expand` splices these together with any custom-action defs
     /// into the resource's `actions()` list.
-    fn action_defs(self) -> Vec<proc_macro2::TokenStream> {
+    fn action_defs(self) -> Vec<(String, proc_macro2::TokenStream)> {
+        let def = |kind: &str| {
+            let ctor = syn::Ident::new(kind, proc_macro2::Span::call_site());
+            (
+                kind.to_string(),
+                quote!(::ash_domain::action::ActionDef::#ctor(#kind)),
+            )
+        };
         match self {
-            ActionSet::Crud => vec![
-                quote!(::ash_domain::action::ActionDef::write("create")),
-                quote!(::ash_domain::action::ActionDef::read("read")),
-                quote!(::ash_domain::action::ActionDef::write("update")),
-                quote!(::ash_domain::action::ActionDef::write("destroy")),
-            ],
-            ActionSet::ReadOnly => vec![quote!(::ash_domain::action::ActionDef::read("read"))],
+            ActionSet::Crud => vec![def("create"), def("read"), def("update"), def("destroy")],
+            ActionSet::ReadOnly => vec![def("read")],
         }
     }
 }
@@ -600,8 +483,15 @@ type FieldTokens = (
     Vec<proc_macro2::TokenStream>,
     Vec<proc_macro2::TokenStream>,
     Vec<proc_macro2::TokenStream>,
-    Option<String>,
+    FieldKeys,
 );
+
+/// The fields that carried `#[attribute(primary_key)]` / `#[attribute(version)]`.
+#[derive(Default)]
+struct FieldKeys {
+    primary_key: Option<String>,
+    version: Option<String>,
+}
 
 fn build_fields(
     fields: &syn::punctuated::Punctuated<syn::Field, syn::token::Comma>,
@@ -609,7 +499,7 @@ fn build_fields(
     let mut attribute_tokens = Vec::new();
     let mut from_fields = Vec::new();
     let mut into_fields = Vec::new();
-    let mut primary_key_name: Option<String> = None;
+    let mut keys = FieldKeys::default();
 
     for field in fields {
         let field_ident = field.ident.as_ref().expect("named field has an ident");
@@ -628,7 +518,14 @@ fn build_fields(
                 if meta.path.is_ident("primary_key") {
                     // No longer an attribute field — it names the resource's PK,
                     // emitted as a `Resource::primary_key()` override below.
-                    primary_key_name = Some(field_name.clone());
+                    keys.primary_key = Some(field_name.clone());
+                } else if meta.path.is_ident("version") {
+                    // The optimistic-concurrency row version, emitted as a
+                    // `Resource::version_attribute()` override.
+                    if keys.version.is_some() {
+                        return Err(meta.error("only one field may be the `version`"));
+                    }
+                    keys.version = Some(field_name.clone());
                 } else if meta.path.is_ident("default") {
                     let lit: Lit = meta.value()?.parse()?;
                     default_value = Some(lit_to_value(&lit)?);
@@ -767,6 +664,17 @@ fn build_fields(
                             ::std::format!("missing field `{}`", #field_name),
                         )
                     })?;
+                    // A null here is most often a field a policy hid from this
+                    // caller; say so, since the fix is to make the field optional.
+                    if __v.is_null() {
+                        return ::std::result::Result::Err(::ash_domain::Error::Serialization(
+                            ::std::format!(
+                                "field `{}` is null; a field that can be null, including one a \
+                                 policy may hide from the caller, must be an `Option`",
+                                #field_name
+                            ),
+                        ));
+                    }
                     #read_inner
                 }
             }
@@ -792,7 +700,7 @@ fn build_fields(
         into_fields.push(into_stmt);
     }
 
-    Ok((attribute_tokens, from_fields, into_fields, primary_key_name))
+    Ok((attribute_tokens, from_fields, into_fields, keys))
 }
 
 /// Derive `ash_domain::Embeddable` (plus `FromRecord` / `IntoRecord`) for a struct
@@ -813,7 +721,7 @@ fn expand_embeddable(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
     let fields = named_fields(&input, "Embeddable")?;
-    let (attribute_tokens, from_fields, into_fields, _pk) = build_fields(fields)?;
+    let (attribute_tokens, from_fields, into_fields, _keys) = build_fields(fields)?;
 
     Ok(quote! {
         impl #impl_generics ::ash_domain::Embeddable for #ident #ty_generics #where_clause {
@@ -911,9 +819,9 @@ pub fn derive_into_record(input: TokenStream) -> TokenStream {
 ///
 /// This is how a resource field gets a real Rust enum instead of a bare
 /// `String`: mark the field `#[attribute(enumerate)]` on the resource and derive
-/// `ValueEnum` on its type. Each variant round-trips as a [`Value::Str`] of its
+/// `ValueEnum` on its type. Each variant round-trips as a `Value::Str` of its
 /// name (lower-cased by default, or a `#[value(rename = "...")]` override), and a
-/// string that matches no variant is an [`Error::Serialization`] on read — so an
+/// string that matches no variant is an `Error::Serialization` on read — so an
 /// unknown status can never enter a typed row.
 ///
 /// Only enums whose variants are all unit (no fields) are supported; a variant
@@ -1459,42 +1367,37 @@ fn parse_aggregates(attrs: &[syn::Attribute]) -> syn::Result<Vec<proc_macro2::To
     Ok(out)
 }
 
-/// The typed-method signature a custom action's kind implies.
+/// The kind a custom action declares.
+#[derive(Clone, Copy, PartialEq)]
 enum CustomKind {
-    /// A create-shaped write: `(domain, ctx, params) -> Self`.
     Create,
-    /// An update-shaped write: `(domain, ctx, id, params) -> Self`.
     Update,
-    /// A destroy-shaped write: `(domain, ctx, id) -> ()`.
     Destroy,
-    /// A read: `(domain, ctx, query) -> Vec<Self>`.
     Read,
+    Generic,
 }
 
-/// Parse repeatable container attributes declaring **custom actions** beyond the
-/// default CRUD set:
+/// Parse repeatable container attributes declaring actions beyond (or
+/// replacing) the default CRUD set, with the behaviour they run:
 ///
 /// ```ignore
-/// #[action(update, name = "completed")]   // Note::completed(&d, &mut ctx, id, params)
-/// #[action(read,   name = "recent")]      // Note::recent(&d, &mut ctx, query)
+/// #[action(update, name = "complete", change = MarkDone, validate = HasTitle)]
+/// #[action(read, name = "open", prepare = OnlyOpen)]
+/// #[action(generic, name = "export", handler = ExportCsv)]
 /// ```
 ///
-/// The attribute is *declarative*: it names the action and its shape so the derive
-/// can emit the matching [`ActionDef`] and a compile-checked typed method that
-/// dispatches through `Domain::handle_action`. The action's **behavior** (e.g. the
-/// `Change` that sets `completed = true`) is attached separately as explicit code —
-/// the derive declares, it does not implement.
+/// Each `change` / `validate` / `prepare` / `handler` value is an expression
+/// whose type implements the matching trait (`Change`, `Validation`,
+/// `Preparation`, `GenericHandler`) — typically a unit struct, or a function
+/// annotated with `#[ash_domain::change]` and friends. `change`, `validate` and
+/// `prepare` are repeatable and run in order. A step the action's kind would
+/// never run is a compile error rather than a silent no-op.
 ///
-/// Generic actions are deliberately *not* declarable here: a generic action needs
-/// its handler at declaration time, so it stays on the hand-written `actions()`
-/// path. Returns `(action_defs, typed_methods)`.
-#[allow(clippy::type_complexity)]
+/// Returns `(name, ActionDef expression)` pairs.
 fn parse_custom_actions(
     attrs: &[syn::Attribute],
-    ident: &syn::Ident,
-) -> syn::Result<(Vec<proc_macro2::TokenStream>, Vec<proc_macro2::TokenStream>)> {
+) -> syn::Result<Vec<(String, proc_macro2::TokenStream)>> {
     let mut defs = Vec::new();
-    let mut methods = Vec::new();
 
     for attr in attrs {
         if !attr.path().is_ident("action") {
@@ -1502,21 +1405,38 @@ fn parse_custom_actions(
         }
         let mut name: Option<String> = None;
         let mut kind: Option<CustomKind> = None;
+        let mut changes: Vec<syn::Expr> = Vec::new();
+        let mut validations: Vec<syn::Expr> = Vec::new();
+        let mut preparations: Vec<syn::Expr> = Vec::new();
+        let mut handler: Option<syn::Expr> = None;
 
         attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("name") {
+            let path = &meta.path;
+            if path.is_ident("name") {
                 name = Some(str_value(&meta)?);
-            } else if meta.path.is_ident("create") {
+            } else if path.is_ident("create") {
                 kind = Some(CustomKind::Create);
-            } else if meta.path.is_ident("update") {
+            } else if path.is_ident("update") {
                 kind = Some(CustomKind::Update);
-            } else if meta.path.is_ident("destroy") {
+            } else if path.is_ident("destroy") {
                 kind = Some(CustomKind::Destroy);
-            } else if meta.path.is_ident("read") {
+            } else if path.is_ident("read") {
                 kind = Some(CustomKind::Read);
+            } else if path.is_ident("generic") {
+                kind = Some(CustomKind::Generic);
+            } else if path.is_ident("change") {
+                changes.push(meta.value()?.parse()?);
+            } else if path.is_ident("validate") {
+                validations.push(meta.value()?.parse()?);
+            } else if path.is_ident("prepare") {
+                preparations.push(meta.value()?.parse()?);
+            } else if path.is_ident("handler") {
+                handler = Some(meta.value()?.parse()?);
             } else {
                 return Err(meta.error(
-                    "unknown `action` option (expected a kind — `create`, `update`, `destroy`, or `read` — or `name = \"...\"`)",
+                    "unknown `action` option (expected a kind — `create`, `update`, `destroy`, \
+                     `read` or `generic` — `name = \"...\"`, or a step: `change = …`, \
+                     `validate = …`, `prepare = …`, `handler = …`)",
                 ));
             }
             Ok(())
@@ -1526,79 +1446,487 @@ fn parse_custom_actions(
         let kind = kind.ok_or_else(|| {
             err(
                 attr,
-                "`action` requires a kind (`create`, `update`, `destroy`, or `read`)",
+                "`action` requires a kind (`create`, `update`, `destroy`, `read`, or `generic`)",
             )
         })?;
-        // The generated method carries the action name; it must be a valid Rust
-        // identifier so the caller can write `Note::completed(…)`.
-        let method_ident = syn::Ident::new(&name, ident.span());
 
-        // Every write kind declares a `write` ActionDef; read declares `read`.
-        let def = match kind {
+        // Reject steps the kind never runs, instead of silently dropping them.
+        let writes = matches!(kind, CustomKind::Create | CustomKind::Update);
+        if !writes && !changes.is_empty() {
+            return Err(err(
+                attr,
+                "`change` runs only on `create` and `update` actions",
+            ));
+        }
+        if !writes && !validations.is_empty() {
+            return Err(err(
+                attr,
+                "`validate` runs only on `create` and `update` actions",
+            ));
+        }
+        if kind != CustomKind::Read && !preparations.is_empty() {
+            return Err(err(attr, "`prepare` runs only on `read` actions"));
+        }
+        if kind != CustomKind::Generic && handler.is_some() {
+            return Err(err(attr, "`handler` is only for `generic` actions"));
+        }
+
+        let mut def = match kind {
             CustomKind::Read => quote!(::ash_domain::action::ActionDef::read(#name)),
-            _ => quote!(::ash_domain::action::ActionDef::write(#name)),
+            CustomKind::Create => quote!(::ash_domain::action::ActionDef::create(#name)),
+            CustomKind::Update => quote!(::ash_domain::action::ActionDef::update(#name)),
+            CustomKind::Destroy => quote!(::ash_domain::action::ActionDef::destroy(#name)),
+            CustomKind::Generic => {
+                let handler = handler
+                    .ok_or_else(|| err(attr, "a `generic` action requires `handler = …`"))?;
+                quote!(::ash_domain::action::ActionDef::generic(
+                    #name,
+                    ::std::sync::Arc::new(#handler)
+                ))
+            }
         };
-        defs.push(def);
-
-        let method = match kind {
-            CustomKind::Create => quote! {
-                #[doc = concat!("Run the custom `", #name, "` action, returning the typed row.")]
-                pub async fn #method_ident(
-                    __domain: &::ash_domain::Domain,
-                    __ctx: &mut ::ash_domain::Context<impl ::ash_domain::Store>,
-                    __params: impl ::ash_domain::IntoRecord,
-                ) -> ::ash_domain::Result<Self> {
-                    __domain
-                        .handle_action::<Self>(__ctx, #name, ::ash_domain::ActionInput::create(__params)?)
-                        .await?
-                        .into_data::<Self>()
-                }
-            },
-            CustomKind::Update => quote! {
-                #[doc = concat!("Run the custom `", #name, "` action on record `__id`, returning the typed row.")]
-                pub async fn #method_ident(
-                    __domain: &::ash_domain::Domain,
-                    __ctx: &mut ::ash_domain::Context<impl ::ash_domain::Store>,
-                    __id: ::ash_domain::Value,
-                    __params: impl ::ash_domain::IntoRecord,
-                ) -> ::ash_domain::Result<Self> {
-                    __domain
-                        .handle_action::<Self>(__ctx, #name, ::ash_domain::ActionInput::update(__id, __params)?)
-                        .await?
-                        .into_data::<Self>()
-                }
-            },
-            CustomKind::Destroy => quote! {
-                #[doc = concat!("Run the custom `", #name, "` action on record `__id`.")]
-                pub async fn #method_ident(
-                    __domain: &::ash_domain::Domain,
-                    __ctx: &mut ::ash_domain::Context<impl ::ash_domain::Store>,
-                    __id: ::ash_domain::Value,
-                ) -> ::ash_domain::Result<()> {
-                    __domain
-                        .handle_action::<Self>(__ctx, #name, ::ash_domain::ActionInput::destroy(__id))
-                        .await?;
-                    ::std::result::Result::Ok(())
-                }
-            },
-            CustomKind::Read => quote! {
-                #[doc = concat!("Run the custom `", #name, "` read action.")]
-                pub async fn #method_ident(
-                    __domain: &::ash_domain::Domain,
-                    __ctx: &mut ::ash_domain::Context<impl ::ash_domain::Store>,
-                    __query: ::ash_domain::Query,
-                ) -> ::ash_domain::Result<::std::vec::Vec<Self>> {
-                    __domain
-                        .handle_action::<Self>(__ctx, #name, ::ash_domain::ActionInput::read(__query))
-                        .await?
-                        .into_data_vec::<Self>()
-                }
-            },
-        };
-        methods.push(method);
+        for c in changes {
+            def = quote!(#def.change(::std::sync::Arc::new(#c)));
+        }
+        for v in validations {
+            def = quote!(#def.validate(::std::sync::Arc::new(#v)));
+        }
+        for p in preparations {
+            def = quote!(#def.prepare(::std::sync::Arc::new(#p)));
+        }
+        defs.push((name, def));
     }
 
-    Ok((defs, methods))
+    Ok(defs)
+}
+
+/// Parse repeatable `#[computed(name = "...", with = <expr>)]` container
+/// attributes into `Computed::new(name, Arc::new(expr))` expressions. `with` is
+/// any expression implementing `Computer` — typically a function marked
+/// `#[ash_domain::computer]`.
+fn parse_computed(attrs: &[syn::Attribute]) -> syn::Result<Vec<proc_macro2::TokenStream>> {
+    let mut out = Vec::new();
+    for attr in attrs {
+        if !attr.path().is_ident("computed") {
+            continue;
+        }
+        let mut name: Option<String> = None;
+        let mut with: Option<syn::Expr> = None;
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("name") {
+                name = Some(str_value(&meta)?);
+            } else if meta.path.is_ident("with") {
+                with = Some(meta.value()?.parse()?);
+            } else {
+                return Err(meta
+                    .error("unknown `computed` option (expected `name = \"...\"` or `with = …`)"));
+            }
+            Ok(())
+        })?;
+        let name = name.ok_or_else(|| err(attr, "`computed` requires `name = \"...\"`"))?;
+        let with = with.ok_or_else(|| err(attr, "`computed` requires `with = …`"))?;
+        out.push(quote!(::ash_domain::Computed::new(#name, ::std::sync::Arc::new(#with))));
+    }
+    Ok(out)
+}
+
+// ── compile-checked filters ─────────────────────────────────────────────────
+
+/// `Type: <expr>` — the input of `filter!`.
+struct FilterInput {
+    ty: syn::Type,
+    expr: syn::Expr,
+}
+
+impl syn::parse::Parse for FilterInput {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let ty = input.parse()?;
+        input.parse::<syn::Token![:]>()?;
+        let expr = input.parse()?;
+        Ok(Self { ty, expr })
+    }
+}
+
+/// `Type: field` — the input of `field!`.
+struct FieldInput {
+    ty: syn::Type,
+    field: syn::Ident,
+}
+
+impl syn::parse::Parse for FieldInput {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let ty = input.parse()?;
+        input.parse::<syn::Token![:]>()?;
+        let field = input.parse()?;
+        Ok(Self { ty, field })
+    }
+}
+
+const FILTER_HELP: &str = "expected `field <op> value` (op: == != < <= > >=), \
+    a boolean `field`, `field.is_in(values)`, `field.is_null()`, `&&`, `||`, `!`, \
+    parentheses, or `{ filter_expr }`";
+
+/// The field a comparison starts from: a bare identifier.
+fn filter_field(expr: &syn::Expr) -> syn::Result<&syn::Ident> {
+    match expr {
+        syn::Expr::Path(p) if p.qself.is_none() => p
+            .path
+            .get_ident()
+            .ok_or_else(|| syn::Error::new_spanned(expr, "expected a field name")),
+        _ => Err(syn::Error::new_spanned(
+            expr,
+            "the left side of a comparison must be a field name",
+        )),
+    }
+}
+
+/// Translate one filter expression. Each comparison also emits a never-called
+/// closure over `&Type` that performs the same comparison in plain Rust, so the
+/// compiler checks that the field exists and that the value compares with its
+/// type.
+fn filter_expr(ty: &syn::Type, expr: &syn::Expr) -> syn::Result<proc_macro2::TokenStream> {
+    use syn::{BinOp, Expr, UnOp};
+    Ok(match expr {
+        Expr::Paren(p) => filter_expr(ty, &p.expr)?,
+        Expr::Group(g) => filter_expr(ty, &g.expr)?,
+        Expr::Block(b) => {
+            // `{ expr }` — splice any `Filter` expression as-is.
+            let block = &b.block;
+            quote!({
+                #[allow(unused_braces)]
+                let __filter = ::ash_domain::Filter::from(#block);
+                __filter
+            })
+        }
+        Expr::Path(_) => {
+            // A bare boolean field: `done` means `done == true`.
+            let field = filter_field(expr)?;
+            quote!({
+                let _ = |__row: &#ty| -> bool { __row.#field };
+                ::ash_domain::Filter::eq(::core::stringify!(#field), true)
+            })
+        }
+        Expr::Unary(u) if matches!(u.op, UnOp::Not(_)) => {
+            let inner = filter_expr(ty, &u.expr)?;
+            quote!(::std::ops::Not::not(#inner))
+        }
+        Expr::Binary(b) => {
+            let combine = match b.op {
+                BinOp::And(_) => Some(quote!(and)),
+                BinOp::Or(_) => Some(quote!(or)),
+                _ => None,
+            };
+            if let Some(method) = combine {
+                let left = filter_expr(ty, &b.left)?;
+                let right = filter_expr(ty, &b.right)?;
+                return Ok(quote!(#left.#method(#right)));
+            }
+            let ctor = match b.op {
+                BinOp::Eq(_) => quote!(eq),
+                BinOp::Ne(_) => quote!(ne),
+                BinOp::Lt(_) => quote!(lt),
+                BinOp::Le(_) => quote!(lte),
+                BinOp::Gt(_) => quote!(gt),
+                BinOp::Ge(_) => quote!(gte),
+                _ => return Err(syn::Error::new_spanned(expr, FILTER_HELP)),
+            };
+            let field = filter_field(&b.left)?;
+            let op = &b.op;
+            let value = &b.right;
+            // A comparison with null is never true (SQL semantics), so
+            // `field == None` would silently match nothing.
+            if let syn::Expr::Path(p) = &**value
+                && p.path.is_ident("None")
+            {
+                return Err(syn::Error::new_spanned(
+                    value,
+                    "a comparison with `None` never matches; use `field.is_null()` \
+                     (or `!field.is_null()`)",
+                ));
+            }
+            quote!({
+                let _ = |__row: &#ty| {
+                    let _ = __row.#field #op #value;
+                };
+                ::ash_domain::Filter::#ctor(::core::stringify!(#field), #value)
+            })
+        }
+        Expr::MethodCall(m) => {
+            let field = filter_field(&m.receiver)?;
+            let check = quote!(let _ = |__row: &#ty| { let _ = &__row.#field; };);
+            match (m.method.to_string().as_str(), m.args.len()) {
+                ("is_null", 0) => quote!({
+                    #check
+                    ::ash_domain::Filter::is_null(::core::stringify!(#field))
+                }),
+                ("is_in", 1) => {
+                    let values = &m.args[0];
+                    quote!({
+                        #check
+                        ::ash_domain::Filter::is_in(::core::stringify!(#field), #values)
+                    })
+                }
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        &m.method,
+                        "expected `.is_in(values)` or `.is_null()`",
+                    ));
+                }
+            }
+        }
+        _ => return Err(syn::Error::new_spanned(expr, FILTER_HELP)),
+    })
+}
+
+/// A [`Filter`](https://docs.rs/ash-domain/latest/ash_domain/enum.Filter.html)
+/// written as a Rust condition over a resource's fields, checked at compile
+/// time. See `ash_domain::filter!`.
+#[proc_macro]
+pub fn filter(input: TokenStream) -> TokenStream {
+    let FilterInput { ty, expr } = parse_macro_input!(input as FilterInput);
+    filter_expr(&ty, &expr)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// A resource attribute's name, checked at compile time against the type's
+/// fields. See `ash_domain::field!`.
+#[proc_macro]
+pub fn field(input: TokenStream) -> TokenStream {
+    let FieldInput { ty, field } = parse_macro_input!(input as FieldInput);
+    quote!({
+        let _ = |__row: &#ty| { let _ = &__row.#field; };
+        ::core::stringify!(#field)
+    })
+    .into()
+}
+
+// ── pipeline steps as functions ─────────────────────────────────────────────
+
+/// Which trait a step attribute implements, and how.
+#[derive(Clone, Copy)]
+enum Step {
+    Change,
+    Validation,
+    Preparation,
+    Policy,
+    Handler,
+    Computer,
+}
+
+impl Step {
+    fn attr(self) -> &'static str {
+        match self {
+            Step::Change => "change",
+            Step::Validation => "validation",
+            Step::Preparation => "preparation",
+            Step::Policy => "policy",
+            Step::Handler => "handler",
+            Step::Computer => "computer",
+        }
+    }
+
+    fn signature(self) -> &'static str {
+        match self {
+            Step::Change => "async fn name(cs: &mut Changeset) -> Result<()>",
+            Step::Validation => "async fn name(cs: &Changeset) -> Result<()>",
+            Step::Preparation => "async fn name(query: &mut Query) -> Result<()>",
+            Step::Policy => "fn name(req: &PolicyRequest) -> Decision",
+            Step::Handler => {
+                "async fn name(cs: &mut Changeset, ctx: &mut HandlerContext) -> Result<Value>"
+            }
+            Step::Computer => "async fn name(row: &Record) -> Result<Value>",
+        }
+    }
+
+    fn arity(self) -> usize {
+        match self {
+            Step::Handler => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// Add `<'_>` to a borrowed `PolicyRequest` / `HandlerContext` written without
+/// its lifetime, which an `async fn` in a trait impl cannot elide.
+fn add_elided_lifetimes(ty: &mut syn::Type) {
+    if let syn::Type::Reference(r) = ty {
+        add_elided_lifetimes(&mut r.elem);
+    } else if let syn::Type::Path(p) = ty
+        && let Some(last) = p.path.segments.last_mut()
+        && (last.ident == "PolicyRequest" || last.ident == "HandlerContext")
+        && last.arguments.is_empty()
+    {
+        last.arguments = syn::PathArguments::AngleBracketed(syn::parse_quote!(<'_>));
+    }
+}
+
+/// Turn `fn name(args) -> R { body }` into a unit struct `name` implementing the
+/// step's trait with `body`, so it can be named in `#[action(change = name)]`.
+fn expand_step(
+    step: Step,
+    attr: TokenStream,
+    item: TokenStream,
+) -> syn::Result<proc_macro2::TokenStream> {
+    if !attr.is_empty() {
+        return Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            format!("`#[{}]` takes no arguments", step.attr()),
+        ));
+    }
+    let mut f: syn::ItemFn = syn::parse(item)?;
+    let wrong_shape = || {
+        syn::Error::new_spanned(
+            &f.sig,
+            format!(
+                "`#[{}]` expects a free function `{}`",
+                step.attr(),
+                step.signature()
+            ),
+        )
+    };
+    if !f.sig.generics.params.is_empty()
+        || f.sig.inputs.len() != step.arity()
+        || f.sig
+            .inputs
+            .iter()
+            .any(|a| matches!(a, syn::FnArg::Receiver(_)))
+    {
+        return Err(wrong_shape());
+    }
+    for arg in f.sig.inputs.iter_mut() {
+        if let syn::FnArg::Typed(t) = arg {
+            add_elided_lifetimes(&mut t.ty);
+        }
+    }
+
+    let syn::ItemFn {
+        attrs,
+        vis,
+        sig,
+        block,
+        ..
+    } = &f;
+    let name = &sig.ident;
+    let inputs = &sig.inputs;
+    let output = &sig.output;
+
+    let method = match step {
+        Step::Change => quote! {
+            impl ::ash_domain::action::Change for #name {
+                async fn change(&self, #inputs) #output #block
+            }
+        },
+        Step::Validation => quote! {
+            impl ::ash_domain::action::Validation for #name {
+                async fn validate(&self, #inputs) #output #block
+            }
+        },
+        Step::Preparation => quote! {
+            impl ::ash_domain::action::Preparation for #name {
+                async fn prepare(&self, #inputs) #output #block
+            }
+        },
+        Step::Policy => quote! {
+            impl ::ash_domain::Policy for #name {
+                async fn authorize(&self, #inputs) #output #block
+            }
+        },
+        Step::Computer => quote! {
+            impl ::ash_domain::aggregate::Computer for #name {
+                async fn compute(&self, #inputs) #output #block
+            }
+        },
+        Step::Handler => quote! {
+            impl ::ash_domain::action::GenericHandler for #name {
+                async fn run(&self, #inputs) #output #block
+            }
+        },
+    };
+
+    Ok(quote! {
+        #(#attrs)*
+        #[allow(non_camel_case_types)]
+        #[derive(Clone, Copy, Debug, Default)]
+        #vis struct #name;
+
+        #[::ash_domain::async_trait]
+        #method
+    })
+}
+
+/// Write a `Change` as a function:
+///
+/// ```ignore
+/// #[ash_domain::change]
+/// async fn mark_done(cs: &mut Changeset) -> Result<()> {
+///     cs.set_attribute("done", true);
+///     Ok(())
+/// }
+///
+/// #[derive(Resource)]
+/// #[action(update, name = "complete", change = mark_done)]
+/// struct Todo { /* … */ }
+/// ```
+///
+/// The function becomes a unit struct of the same name implementing the trait,
+/// so it can be named in `#[action(change = …)]` or passed to
+/// `ActionDef::change(Arc::new(mark_done))`.
+#[proc_macro_attribute]
+pub fn change(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand_step(Step::Change, attr, item)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Write a `Validation` as a function:
+/// `async fn name(cs: &Changeset) -> Result<()>`. See [`macro@change`].
+#[proc_macro_attribute]
+pub fn validation(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand_step(Step::Validation, attr, item)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Write a `Preparation` as a function:
+/// `async fn name(query: &mut Query) -> Result<()>`. See [`macro@change`].
+#[proc_macro_attribute]
+pub fn preparation(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand_step(Step::Preparation, attr, item)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Write a `Policy` as a function:
+/// `fn name(req: &PolicyRequest) -> Decision` (or `async fn`). See
+/// [`macro@change`].
+#[proc_macro_attribute]
+pub fn policy(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand_step(Step::Policy, attr, item)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Write a computed field's `Computer` as a function:
+/// `async fn name(row: &Record) -> Result<Value>`. Name it in
+/// `#[computed(name = "…", with = name)]`. See [`macro@change`].
+#[proc_macro_attribute]
+pub fn computer(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand_step(Step::Computer, attr, item)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Write a generic action's `GenericHandler`
+/// as a function:
+/// `async fn name(cs: &mut Changeset, ctx: &mut HandlerContext) -> Result<Value>`.
+/// Name it in `#[action(generic, name = "…", handler = name)]`. See
+/// [`macro@change`].
+#[proc_macro_attribute]
+pub fn handler(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand_step(Step::Handler, attr, item)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
 }
 
 /// Read a `name = "value"` string from a nested-meta entry.

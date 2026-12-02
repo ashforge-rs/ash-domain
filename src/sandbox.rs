@@ -17,13 +17,12 @@
 //!
 //! ```no_run
 //! # use ash_domain::sandbox::Sandbox;
-//! # use ash_domain::{Domain, DomainConfig, DomainContext};
 //! # fn demo() -> ash_domain::Result<()> {
 //! let sb = Sandbox::new();
-//! let domain = Domain::new(DomainConfig {
-//!     // resources: vec![erase::<Order>()], extensions: ...,
-//!     ..sb.config() // deterministic clock + ids, recording notifier
-//! }, DomainContext::new());
+//! let domain = sb
+//!     .builder() // deterministic clock + ids, recording notifier
+//!     // .register::<Order>().extension(...)
+//!     .build();
 //! let mut ctx = sb.context(); // recording, fault-injectable in-memory store
 //!
 //! // ... drive the domain, then assert yourself over what was recorded:
@@ -50,7 +49,7 @@
 //!
 //! **Transactional scenarios.** A plain [`Sandbox::context`] declines
 //! transactions, so it cannot reach the domain's transactional path at all — and
-//! the [`EventHandler::stage`] outbox pass is
+//! the [`EventStager::stage`](crate::EventStager::stage) outbox pass is
 //! *refused outright* by the domain against such a store.
 //! [`Sandbox::transactional_context`] hands you one that offers a recorded,
 //! fault-injectable transaction instead: lifecycle lands as kind `"txn"`
@@ -92,7 +91,6 @@ use crate::clock::Clock;
 use crate::context::Context;
 use crate::datalayer::DataLayer;
 use crate::datalayer::memory::InMemoryDataLayer;
-use crate::domain::DomainConfig;
 use crate::error::{Error, Result};
 use crate::event::{DomainEvent, EventHandler};
 use crate::id::IdGenerator;
@@ -105,8 +103,8 @@ use crate::value::{Record, Value};
 /// plan, a manual clock, and a seed for ids.
 ///
 /// This is a *constructor*, not a wrapper — you still build the
-/// [`Domain`](crate::Domain) and drive it yourself. [`config`](Sandbox::config)
-/// hands you a pre-wired [`DomainConfig`] to extend with your resources;
+/// [`Domain`](crate::Domain) and drive it yourself. [`builder`](Sandbox::builder)
+/// hands you a pre-wired domain builder to add your resources to;
 /// [`context`](Sandbox::context) hands you a context over a recording,
 /// fault-injectable in-memory store. The handles are public: script faults via
 /// `sb.faults`, tick time via `sb.clock`, assert via `sb.effects`.
@@ -136,29 +134,27 @@ impl Sandbox {
         }
     }
 
-    /// A [`DomainConfig`] pre-wired for this sandbox: the manual clock, seeded
-    /// ids, and a [`RecordingHandler`] (so every committed action's
-    /// [`DomainEvent`] lands in the log). Extend it with your resources,
-    /// extensions, and policy: `DomainConfig { resources: vec![…], ..sb.config() }`.
+    /// A [`DomainBuilder`](crate::DomainBuilder) pre-wired for this sandbox:
+    /// the manual clock, seeded ids, and a [`RecordingHandler`] (so every
+    /// committed action's [`DomainEvent`] lands in the log). Register your
+    /// resources, extensions and policies on it and build.
     ///
-    /// The config ships **permissive** policies — the sandbox exercises side
-    /// effects, and the domain's operation gate is default-deny, so an empty set
-    /// would forbid every scenario action. Override `policies` (with a
-    /// default-deny [`PolicySet`](crate::PolicySet) plus your rules) when the
-    /// authorization behavior itself is what the scenario asserts.
+    /// The builder starts **permissive** — the sandbox exercises side effects,
+    /// and the domain's operation gate is default-deny, so an empty set would
+    /// forbid every scenario action. Call
+    /// [`policies`](crate::DomainBuilder::policies) when the authorization
+    /// behaviour itself is what the scenario asserts.
     ///
     /// Each call builds a fresh id generator from the same seed — use one
-    /// config per scenario so id sequences stay reproducible.
-    pub fn config(&self) -> DomainConfig {
-        DomainConfig {
-            clock: self.clock.clone(),
-            id_generator: Arc::new(SeededIdGenerator::new(self.seed)),
-            event_handlers: vec![Arc::new(
+    /// builder per scenario so id sequences stay reproducible.
+    pub fn builder(&self) -> crate::DomainBuilder {
+        crate::Domain::builder()
+            .clock(self.clock.clone())
+            .id_generator(SeededIdGenerator::new(self.seed))
+            .event_handler(Arc::new(
                 RecordingHandler::new(self.effects.clone()).with_faults(self.faults.clone()),
-            )],
-            policies: crate::policy::PolicySet::permissive(),
-            ..DomainConfig::default()
-        }
+            ))
+            .permissive()
     }
 
     /// A context over a fresh in-memory store whose every call is recorded and
@@ -188,7 +184,7 @@ impl Sandbox {
     ///
     /// Use this whenever the scenario touches the transactional path: rollback
     /// ordering, an `after_action` failure undoing a write, or the
-    /// [`EventHandler::stage`] outbox pass —
+    /// [`EventStager::stage`](crate::EventStager::stage) outbox pass —
     /// which the domain *refuses to run at all* against a store that declines
     /// transactions, so a plain [`context`](Sandbox::context) cannot reach it.
     ///
@@ -237,7 +233,7 @@ impl Sandbox {
     /// # use ash_domain::sandbox::Sandbox;
     /// let sb = Sandbox::new();
     /// let audit = Arc::new(AuditExtension::new(sb.audit_backend()));
-    /// // DomainConfig { extensions: vec![audit], ..sb.config() }
+    /// // sb.builder().extension(audit).build()
     /// ```
     #[cfg(feature = "audit")]
     pub fn audit_backend(&self) -> Arc<RecordingAuditBackend> {
@@ -251,7 +247,7 @@ impl Default for Sandbox {
     }
 }
 
-// ── Deterministic seams ──────────────────────────────────────────────────────
+// ── Deterministic clock and ids ──────────────────────────────────────────────────────
 
 /// A [`Clock`] you advance by hand, so time in a scenario is fully controlled.
 ///
@@ -300,8 +296,8 @@ impl Clock for ManualClock {
 /// Each key is a UUID built from a seeded PRNG (same seed ⇒ same id sequence),
 /// so a scenario reproduces the same ids given the same *order* of calls (a
 /// single-threaded run guarantees the order). Unlike
-/// [`DefaultIdGenerator`](crate::DefaultIdGenerator) (a `"{resource}-{n}"`
-/// string), it emits UUIDs, but with no OS entropy.
+/// [`DefaultIdGenerator`](crate::DefaultIdGenerator), which seeds from the
+/// operating system, it uses no entropy at all.
 pub struct SeededIdGenerator {
     rng: Mutex<u64>,
 }
@@ -713,7 +709,7 @@ impl FaultPlan {
     }
 }
 
-// ── Recorders for the built-in effect seams ──────────────────────────────────
+// ── Recorders for the built-in effect traits ──────────────────────────────────
 
 /// An [`EventHandler`] that records every [`DomainEvent`] into an [`EffectLog`]
 /// instead of acting on it — and can fail handling on demand via a
@@ -839,9 +835,12 @@ impl<L> SpyLayer<L> {
         F: std::future::Future<Output = Result<T>> + Send,
         T: Send,
     {
-        // A replay of already-recorded transactional writes: run it, record
-        // nothing. The call was logged when it was issued.
-        let record = record && !self.replaying.load(Ordering::Relaxed);
+        // A replay of transactional writes being committed: just run it. The
+        // call was logged, and any fault decided, when it was issued; a fault
+        // now would leave the transaction half applied.
+        if self.replaying.load(Ordering::Relaxed) {
+            return run.await;
+        }
         if let Some(err) = self.decide(&call) {
             if record {
                 self.log
@@ -920,7 +919,7 @@ impl<L: DataLayer> DataLayer for SpyLayer<L> {
     ) -> Result<Record> {
         // A distinct op from `update`: a scenario must be able to assert that a
         // versioned resource took the *conditional* path, since silently taking
-        // the unconditional one is precisely the lost-update bug the seam exists
+        // the unconditional one is precisely the lost-update bug versioning exists
         // to prevent.
         let call = Effect::new("write")
             .with("op", "update_versioned")
@@ -974,19 +973,17 @@ impl<L: DataLayer> DataLayer for SpyLayer<L> {
 
     async fn aggregate(
         &self,
-        destination: &str,
-        destination_attribute: &str,
-        keys: &[Value],
+        query: &Query,
+        group_by: &str,
         aggregate: &Aggregate,
     ) -> Result<Option<HashMap<String, Value>>> {
         let call = Effect::new("read")
             .with("op", "aggregate")
-            .with("resource", destination.to_string());
+            .with("resource", query.resource.clone());
         self.guarded(
             call,
             self.reads,
-            self.inner
-                .aggregate(destination, destination_attribute, keys, aggregate),
+            self.inner.aggregate(query, group_by, aggregate),
         )
         .await
     }
@@ -999,7 +996,7 @@ impl<L: DataLayer> DataLayer for SpyLayer<L> {
 /// A plain `Arc<SpyLayer<_>>` is already a `Store`, but it *declines*
 /// transactions (`begin` returns `None`, the blanket default), so a scenario
 /// using one can never reach the domain's transactional path — the rollback
-/// ordering, or the [`EventHandler::stage`]
+/// ordering, or the [`EventStager::stage`](crate::EventStager::stage)
 /// outbox pass, which the domain refuses to run at all without a transaction to
 /// join. Wrap the same layer in this and that whole path opens up.
 ///
@@ -1011,7 +1008,13 @@ impl<L: DataLayer> DataLayer for SpyLayer<L> {
 /// The transaction is **buffered**: writes issued through it are held and
 /// applied to the inner layer on `commit`, and dropped on `rollback`. That is
 /// what makes a rolled-back write genuinely invisible afterwards, which is the
-/// property the domain's rollback path depends on — and what
+/// property the domain's rollback path depends on. A [`FaultPlan`] fails such a
+/// write when it is issued, as it would outside a transaction. The buffer is
+/// not checked against the store until commit, and commit applies it one write
+/// at a time: if the inner layer itself refuses one (a duplicate key, say), the
+/// commit fails but the earlier writes stay. To test a failure, inject it.
+///
+/// That a rollback leaves nothing behind is what
 /// [`Conformance::check_store`](crate::datalayer::conformance::Conformance::check_store)
 /// verifies.
 ///
@@ -1036,6 +1039,9 @@ pub struct TransactionalSpyStore<L> {
     /// wrapped [`SpyLayer`] does not record them a second time. `None` when the
     /// wrapped layer is not a `SpyLayer` and therefore records nothing anyway.
     replay: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The wrapped [`SpyLayer`]'s fault plan, which governs writes inside a
+    /// transaction just as it does writes outside one.
+    write_faults: Option<FaultPlan>,
 }
 
 impl<L> TransactionalSpyStore<L> {
@@ -1050,11 +1056,15 @@ impl<L> TransactionalSpyStore<L> {
             log,
             faults: None,
             replay: None,
+            write_faults: None,
         }
     }
 
     /// Consult `faults` before `begin`/`commit`/`rollback`; a `Some(error)`
     /// decision fails that step (recorded with outcome `"fault"`).
+    ///
+    /// A write inside a transaction is checked when it is issued, against the
+    /// wrapped [`SpyLayer`]'s plan, or against this one if the layer has none.
     #[must_use]
     pub fn with_faults(mut self, faults: FaultPlan) -> Self {
         self.faults = Some(faults);
@@ -1073,11 +1083,13 @@ impl<L> TransactionalSpyStore<SpyLayer<L>> {
     /// point it was issued.
     pub fn over_spy(layer: Arc<SpyLayer<L>>, log: EffectLog) -> Self {
         let replay = Some(layer.replay_flag());
+        let write_faults = layer.faults.clone();
         Self {
             layer,
             log,
             faults: None,
             replay,
+            write_faults,
         }
     }
 }
@@ -1100,6 +1112,7 @@ impl<L: DataLayer + 'static> crate::context::Store for TransactionalSpyStore<L> 
             layer: self.layer.clone() as Arc<dyn DataLayer>,
             log: self.log.clone(),
             faults: self.faults.clone(),
+            write_faults: self.write_faults.clone().or_else(|| self.faults.clone()),
             replay: self.replay.clone(),
             buffered: Mutex::new(Vec::new()),
         })))
@@ -1132,6 +1145,7 @@ struct SpyTransaction {
     layer: Arc<dyn DataLayer>,
     log: EffectLog,
     faults: Option<FaultPlan>,
+    write_faults: Option<FaultPlan>,
     replay: Option<Arc<std::sync::atomic::AtomicBool>>,
     buffered: Mutex<Vec<Staged>>,
 }
@@ -1141,31 +1155,38 @@ impl SpyTransaction {
         self.faults.as_ref().and_then(|f| f.decide(call))
     }
 
-    fn stage(&self, op: Staged) {
+    /// Record the write `call` and buffer `op`, unless the fault plan fails
+    /// it, in which case it is recorded as a fault and nothing is buffered.
+    fn stage(&self, call: Effect, op: Staged) -> Result<()> {
+        let call = call.with("in_txn", true);
+        if let Some(err) = self.write_faults.as_ref().and_then(|f| f.decide(&call)) {
+            self.log
+                .record(call.with("outcome", "fault").with("error", err.to_string()));
+            return Err(err);
+        }
+        self.log.record(call.with("outcome", "ok"));
         self.buffered
             .lock()
             .expect("spy transaction poisoned")
             .push(op);
+        Ok(())
     }
 }
 
 #[async_trait]
 impl DataLayer for SpyTransaction {
     async fn create(&self, resource: &str, pk: &str, record: Record) -> Result<Record> {
-        self.log.record(
-            Effect::new("write")
-                .with("op", "create")
-                .with("resource", resource.to_string())
-                .with("in_txn", true)
-                .with("id", record.get(pk).cloned().unwrap_or(Value::Null))
-                .with("data", record.clone())
-                .with("outcome", "ok"),
-        );
-        self.stage(Staged::Create {
+        let call = Effect::new("write")
+            .with("op", "create")
+            .with("resource", resource.to_string())
+            .with("id", record.get(pk).cloned().unwrap_or(Value::Null))
+            .with("data", record.clone());
+        let op = Staged::Create {
             resource: resource.to_string(),
             pk: pk.to_string(),
             record: record.clone(),
-        });
+        };
+        self.stage(call, op)?;
         // Echo the row as a layer would, without making it durable yet.
         Ok(record)
     }
@@ -1188,21 +1209,18 @@ impl DataLayer for SpyTransaction {
         id: &Value,
         changes: &Record,
     ) -> Result<Record> {
-        self.log.record(
-            Effect::new("write")
-                .with("op", "update")
-                .with("resource", resource.to_string())
-                .with("in_txn", true)
-                .with("id", id.clone())
-                .with("changes", changes.clone())
-                .with("outcome", "ok"),
-        );
-        self.stage(Staged::Update {
+        let call = Effect::new("write")
+            .with("op", "update")
+            .with("resource", resource.to_string())
+            .with("id", id.clone())
+            .with("changes", changes.clone());
+        let op = Staged::Update {
             resource: resource.to_string(),
             pk: pk.to_string(),
             id: id.clone(),
             changes: changes.clone(),
-        });
+        };
+        self.stage(call, op)?;
         // The merged row a caller expects back: prior state plus the changes.
         let mut merged = self.layer.get(resource, pk, id).await?.unwrap_or_default();
         for (field, value) in changes.iter() {
@@ -1212,20 +1230,16 @@ impl DataLayer for SpyTransaction {
     }
 
     async fn destroy(&self, resource: &str, pk: &str, id: &Value) -> Result<()> {
-        self.log.record(
-            Effect::new("write")
-                .with("op", "destroy")
-                .with("resource", resource.to_string())
-                .with("in_txn", true)
-                .with("id", id.clone())
-                .with("outcome", "ok"),
-        );
-        self.stage(Staged::Destroy {
+        let call = Effect::new("write")
+            .with("op", "destroy")
+            .with("resource", resource.to_string())
+            .with("id", id.clone());
+        let op = Staged::Destroy {
             resource: resource.to_string(),
             pk: pk.to_string(),
             id: id.clone(),
-        });
-        Ok(())
+        };
+        self.stage(call, op)
     }
 }
 
@@ -1252,7 +1266,11 @@ impl crate::datalayer::Transaction for SpyTransaction {
         if let Some(flag) = &self.replay {
             flag.store(false, Ordering::Relaxed);
         }
-        applied?;
+        if let Err(err) = applied {
+            self.log
+                .record(call.with("outcome", "error").with("error", err.to_string()));
+            return Err(err);
+        }
         self.log
             .record(call.with("outcome", "ok").with("applied", count as i64));
         Ok(())

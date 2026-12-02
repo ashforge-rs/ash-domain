@@ -2,7 +2,7 @@
 //! [`Computed`] fields.
 //!
 //! Both are *declarative descriptors* a [`Resource`](crate::Resource) returns,
-//! plus a compute seam the consumer implements — the same split as every other
+//! plus a compute trait the consumer implements — the same split as every other
 //! part of the framework. The core defines what an aggregate or computed field
 //! *is* and how it's requested; it ships no query planner or expression engine.
 //!

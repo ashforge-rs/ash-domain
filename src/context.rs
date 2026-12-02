@@ -12,11 +12,10 @@
 //!   (`create` / `read` / `update` / `destroy`) require `B: Store`, which hands
 //!   them a [`DataLayer`] to run against.
 //!
-//! Anything richer — transactions, batching, savepoints, a unit-of-work — is
-//! **the consumer's to define**: implement a [`DataLayer`] with the extra
-//! methods you need and a backend (a `Store`) that drives them, then add the
-//! lifecycle methods to *your* type. The core deliberately ships no transaction
-//! machinery, so it imposes no lifecycle you must fit.
+//! A `Store` may also open a [`Transaction`](crate::Transaction) through
+//! [`Store::begin`]; the write pipeline then runs inside it and commits at the
+//! end. Anything richer — batching, savepoints, a unit-of-work — is the
+//! consumer's to define on their own backend type.
 //!
 //! Alongside its backend, a context carries two open-ended bags any operation
 //! threaded through it can write to:
@@ -226,8 +225,8 @@ fn downcast_owned<T: 'static>(boxed: Box<dyn Any + Send + Sync>) -> Option<T> {
 /// Where an [`Extensions`] bag on a [`Context`] is *request-scoped* (one unit of
 /// work), a `DomainContext` holds the long-lived handles a domain and its
 /// handlers reuse across every operation: an HTTP client, a database or cache
-/// pool, a message-bus producer, an external policy-service client. It is passed
-/// to [`Domain::new`](crate::Domain::new) and stored there.
+/// pool, a message-bus producer, an external policy-service client. Register
+/// them with [`DomainBuilder::client`](crate::DomainBuilder::client).
 ///
 /// Clients are keyed by type (the same primitive as [`Extensions`]), so there is
 /// **at most one client per type** and handler code retrieves one with no string
@@ -364,7 +363,7 @@ impl std::fmt::Debug for DomainContext {
 /// asks for the piece it needs ([`ctx.extract::<Cache>()`](Context::extract))
 /// without knowing the shape of the whole backend.
 ///
-/// It is the composition seam that keeps `B` from having to be monolithic: your
+/// It is the composition point that keeps `B` from having to be monolithic: your
 /// backend is one `AppState` struct, you implement `FromRef<AppState>` for each
 /// utility it holds (cheap `.clone()`s of `Arc`-shared handles), and both the
 /// CRUD [`Store`] and your own code pull what they need out of the same value.
@@ -447,7 +446,7 @@ pub trait Store: Send + Sync {
     /// which is a consumer concern.
     ///
     /// The default declines, so every existing backend is unaffected. Override it
-    /// to opt a store into transactional writes. See `docs/transaction-seam.md`.
+    /// to opt a store into transactional writes. See `docs/architecture/storage.md`.
     async fn begin(&self) -> Result<Option<Box<dyn crate::datalayer::Transaction>>> {
         Ok(None)
     }
@@ -532,7 +531,7 @@ impl<B> Context<B> {
     ///
     /// The actor is an opaque [`Record`] — **the core defines no identity type**
     /// (no `User`, session, token, or credential). It only carries whatever
-    /// record you set here to the [`Policy`](crate::Policy) seam. That is the
+    /// record you set here to the [`Policy`](crate::Policy) trait. That is the
     /// whole authentication contract: an auth library (an `ash-auth`) is a
     /// *consumer-side* concern that verifies credentials however it likes — its
     /// own tables, its own hashing, its own token format — and then calls
@@ -584,9 +583,9 @@ impl<B> Context<B> {
 
     /// Opt this unit of work into reading **across all tenants**, dropping the
     /// tenant predicate the domain would otherwise fold into a
-    /// [`read`](crate::Domain::handle_action) of a tenant-scoped resource.
+    /// [`read`](crate::Domain::run) of a tenant-scoped resource.
     ///
-    /// This is the deliberate, auditable seam for a global/admin read — the *only*
+    /// This is the deliberate, auditable switch for a global/admin read — the *only*
     /// sanctioned way past tenant scoping, so such a read is a visible call at the
     /// site rather than a raw query smuggled around the guard. Its contract is
     /// narrow on purpose:
@@ -825,8 +824,7 @@ impl<'a> HandlerContext<'a> {
     }
 
     /// The [`Store`] the handler runs against, if this operation was invoked on a
-    /// persistence-backed context. Mirrors the `store` argument handlers already
-    /// receive.
+    /// persistence-backed context.
     pub fn store(&self) -> Option<&dyn Store> {
         self.store
     }

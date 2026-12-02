@@ -21,21 +21,21 @@
 //!   only ships *committed* completions: no false shipment for a write that
 //!   never landed.
 //! - **FAULT(ship)** — the write commits, then the shipment client is down. The
-//!   dual hazard: with no transaction seam the write *is* the commit, so the
+//!   dual hazard: with no transactions the write *is* the commit, so the
 //!   caller gets `Err` on a row that **stands committed**. Nothing is silently
 //!   dropped — but at-least-once delivery is on you (an outbox). This is the
 //!   contract you reason from, so the example makes it observable.
 
 use std::sync::Arc;
 
-use ash_domain::action::{ActionResult, Changeset};
+use ash_domain::action::{ActionOutcome, Changeset};
 use ash_domain::attribute::Attribute;
 use ash_domain::datalayer::memory::InMemoryDataLayer;
 use ash_domain::extension::Extension;
 use ash_domain::sandbox::{Effect, EffectLog, FaultPlan, Sandbox, SpyLayer};
 use ash_domain::{
-    ActionDef, ActionInput, Context, DataLayer, Domain, DomainConfig, DomainContext, Error, Record,
-    Resource, Result, Store, Value, erase, expect_none, expect_one,
+    ActionDef, ActionInput, Context, DataLayer, Domain, Error, Record, Resource, Result, Store,
+    Value, expect_none, expect_one,
 };
 use async_trait::async_trait;
 
@@ -62,8 +62,8 @@ impl Resource for Order {
 
     fn actions() -> Vec<ActionDef> {
         vec![
-            ActionDef::write("create"),
-            ActionDef::write("complete").change_lambda(|mut cs| async move {
+            ActionDef::create("create"),
+            ActionDef::update("complete").change_lambda(|mut cs| async move {
                 cs.set_attribute("status", "complete");
                 Ok(cs)
             }),
@@ -88,14 +88,14 @@ impl Extension for ShipOnComplete {
         "ship-on-complete"
     }
 
-    async fn after_action(&self, cs: &Changeset, result: &mut ActionResult) -> Result<()> {
+    async fn after_action(&self, cs: &Changeset, result: &mut ActionOutcome) -> Result<()> {
         if !(cs.resource == "order" && cs.action == "complete") {
             return Ok(());
         }
         // Read the id from the *persisted* result — the committed truth — not the
         // staged changeset. A completion always returns the stored record;
         // anything else is a real error, surfaced, never a silently-null shipment.
-        let ActionResult::Record(persisted) = result else {
+        let ActionOutcome::Record(persisted) = result else {
             return Err(Error::invalid(
                 "complete did not return the persisted order",
             ));
@@ -121,28 +121,19 @@ impl Extension for ShipOnComplete {
 
 /// A domain with no side-effect code — the RED baseline.
 fn plain_domain(sb: &Sandbox) -> Domain {
-    Domain::new(
-        DomainConfig {
-            resources: vec![erase::<Order>()],
-            ..sb.config() // deterministic clock + ids, recording notifier
-        },
-        DomainContext::new(),
-    )
+    // deterministic clock + ids, recording notifier
+    sb.builder().register::<Order>().build()
 }
 
 /// A domain wired with the shipment extension — the solution under test.
 fn ship_domain(sb: &Sandbox) -> Domain {
-    Domain::new(
-        DomainConfig {
-            resources: vec![erase::<Order>()],
-            extensions: vec![Arc::new(ShipOnComplete {
-                shipper: sb.effects.clone(),
-                faults: sb.faults.clone(),
-            })],
-            ..sb.config()
-        },
-        DomainContext::new(),
-    )
+    sb.builder()
+        .register::<Order>()
+        .extension(Arc::new(ShipOnComplete {
+            shipper: sb.effects.clone(),
+            faults: sb.faults.clone(),
+        }))
+        .build()
 }
 
 /// The success path: create an order and complete it, returning its id. When a
@@ -150,7 +141,7 @@ fn ship_domain(sb: &Sandbox) -> Domain {
 /// the partial-failure phases step outside this helper on purpose.
 async fn complete_an_order(domain: &Domain, ctx: &mut Context<impl Store>) -> Result<Value> {
     let order = domain
-        .handle_action::<Order>(ctx, "create", ActionInput::create(Record::new())?)
+        .run::<Order>(ctx, "create", ActionInput::create(Record::new()))
         .await?
         .into_record()?;
     let id = order
@@ -158,10 +149,10 @@ async fn complete_an_order(domain: &Domain, ctx: &mut Context<impl Store>) -> Re
         .cloned()
         .ok_or_else(|| Error::invalid("created order has no id"))?;
     domain
-        .handle_action::<Order>(
+        .run::<Order>(
             ctx,
             "complete",
-            ActionInput::update(id.clone(), Record::new())?,
+            ActionInput::update(id.clone(), Record::new()),
         )
         .await?;
     Ok(id)
@@ -211,7 +202,7 @@ async fn main() -> Result<()> {
 
     // ── FAULT(ship): the write commits, then the shipment client is down ──
     // The hard half of "bulletproof". The completion is durable *before* the
-    // side effect runs, and this store has no transaction seam — so the domain
+    // side effect runs, and this store has no transactions — so the domain
     // cannot roll it back. We drive create/complete by hand (not the helper),
     // because the whole point is the partial failure the success path can't show.
     let sb = Sandbox::new();
@@ -225,7 +216,7 @@ async fn main() -> Result<()> {
     let domain = ship_domain(&sb);
 
     let order = domain
-        .handle_action::<Order>(&mut ctx, "create", ActionInput::create(Record::new())?)
+        .run::<Order>(&mut ctx, "create", ActionInput::create(Record::new()))
         .await?
         .into_record()?;
     let id = order
@@ -233,17 +224,17 @@ async fn main() -> Result<()> {
         .cloned()
         .ok_or_else(|| Error::invalid("created order has no id"))?;
     let err = domain
-        .handle_action::<Order>(
+        .run::<Order>(
             &mut ctx,
             "complete",
-            ActionInput::update(id.clone(), Record::new())?,
+            ActionInput::update(id.clone(), Record::new()),
         )
         .await
         .unwrap_err();
 
     // The shipment was attempted and faulted — recorded, not silently dropped…
     expect_one!(sb.effects, "shipment.requested", outcome: "fault")?;
-    // …the completion write itself succeeded — with no transaction seam the write
+    // …the completion write itself succeeded — with no transactions the write
     // *is* the commit, so there is nothing to roll back…
     expect_one!(sb.effects, "write", op: "update", outcome: "ok")?;
     // …the post-commit event was never emitted (`after_action` failed first), so
